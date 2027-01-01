@@ -23,11 +23,19 @@ T_F32, T_F16, T_Q4_0, T_Q4_1, T_Q5_0, T_Q5_1, T_Q8_0 = 0, 1, 2, 3, 6, 7, 8
 T_Q2_K, T_Q3_K, T_Q4_K, T_Q5_K, T_Q6_K = 10, 11, 12, 13, 14
 T_IQ2_XXS, T_IQ2_XS, T_IQ3_XXS, T_IQ1_S = 16, 17, 18, 19
 T_IQ4_NL, T_IQ3_S, T_IQ2_S, T_IQ4_XS, T_IQ1_M = 20, 21, 22, 23, 29
+T_IQ2_K, T_IQ3_K, T_IQ4_K, T_IQ5_K, T_IQ6_K = 137, 138, 139, 140, 141
 K_QUANTS = ("q2_k", "q3_k", "q4_k", "q5_k", "q6_k")
 IQ_SUPER = ("iq2_xxs", "iq2_xs", "iq2_s", "iq3_xxs", "iq3_s",
             "iq1_s", "iq1_m", "iq4_xs")  # 256-elem super-blocks
 IQ_RANDOM = {"iq2_xxs": T_IQ2_XXS, "iq2_xs": T_IQ2_XS, "iq3_xxs": T_IQ3_XXS,
-             "iq3_s": T_IQ3_S, "iq1_s": T_IQ1_S, "iq1_m": T_IQ1_M}
+             "iq3_s": T_IQ3_S, "iq1_s": T_IQ1_S, "iq1_m": T_IQ1_M,
+             "iq2_k": T_IQ2_K, "iq3_k": T_IQ3_K, "iq4_k": T_IQ4_K,
+             "iq5_k": T_IQ5_K, "iq6_k": T_IQ6_K}
+# Agention trellis: ON-DISK ids (collide with ik IQ4_KS/IQ2_KS/IQ4_KSS/
+# Q8_K16/Q8_K32/Q8_KR8); files carry agention.trellis.state_bits=15.
+TQ_RANDOM = {"tq2_t": 144, "tqk6": 145, "tqk7": 146,
+             "tqp5": 147, "tqp6": 148, "tqp7": 149}
+TRELLIS = False
 
 import iq_tables as _iq  # noqa: E402  (ggml grid/codebook tables)
 
@@ -395,17 +403,25 @@ def quantize_iq_random(w, q, rng):
     exercises the dequant path; engine vs reference must still agree."""
     rows, cols = w.shape
     bsz = {"iq2_xxs": 66, "iq2_xs": 74, "iq3_xxs": 98, "iq3_s": 110,
-           "iq1_s": 50, "iq1_m": 56}[q]
-    nblk = rows * (cols // 256)
+           "iq1_s": 50, "iq1_m": 56,
+           "iq2_k": 76, "iq3_k": 110, "iq4_k": 144, "iq5_k": 176,
+           "iq6_k": 212,
+           "tqk6": 26, "tqk7": 30, "tq2_t": 34,
+           "tqp5": 42, "tqp6": 50, "tqp7": 58}[q]
+    eb = 128 if q in TQ_RANDOM else 256  # elems per block
+    nblk = rows * (cols // eb)
     out = rng.integers(0, 256, size=(nblk, bsz), dtype=np.uint8)
     if q == "iq1_m":
         # assembled fp16 scale := 0.03, dl nibbles := 0
         s_bits = int(np.float16(0.03).view(np.uint16))
         sc = [((s_bits >> (4 * i)) & 0xF) << 12 for i in range(4)]
         out[:, 48:56] = np.asarray(sc, dtype="<u2").view(np.uint8).reshape(1, 8)
+    elif q == "iq6_k":
+        # int8 sub-scales x poly (~130) need a small d to stay sane
+        out[:, 0:2] = np.asarray([0.002], dtype="<f2").view(np.uint8)
     else:
         out[:, 0:2] = np.asarray([0.02], dtype="<f2").view(np.uint8)
-    return out.reshape(rows, cols // 256, bsz).tobytes()
+    return out.reshape(rows, cols // eb, bsz).tobytes()
 
 
 def build_tensors(rng, quant):
@@ -418,7 +434,10 @@ def build_tensors(rng, quant):
     def encode_mat(w, q):
         # Like real GGUF converters: K-quants need cols % 256 == 0,
         # other rows fall back to Q8_0.
-        if q in K_QUANTS and w.shape[1] % 256 != 0:
+        if q in TQ_RANDOM and w.shape[1] % 128 != 0:
+            q = "q8_0"
+        if (q in K_QUANTS or q in ("iq2_k", "iq3_k", "iq4_k", "iq5_k", "iq6_k")) \
+                and w.shape[1] % 256 != 0:
             q = "q8_0"
         if q in IQ_SUPER and w.shape[1] % 256 != 0:
             q = "q8_0"
@@ -456,6 +475,8 @@ def build_tensors(rng, quant):
             return T_IQ2_S, quantize_iq2_s(w)
         if q in IQ_RANDOM:
             return IQ_RANDOM[q], quantize_iq_random(w, q, rng)
+        if q in TQ_RANDOM:
+            return TQ_RANDOM[q], quantize_iq_random(w, q, rng)
         raise ValueError(q)
 
     def add_mat(name, w):
@@ -572,6 +593,8 @@ def write_gguf(path, tensors, tokens, types):
     w_kv_f32(f"{ARCH}.rope.freq_base", 10000.0)
     w_kv_f32(f"{ARCH}.attention.layer_norm_rms_epsilon", 1e-5)
     w_kv_u32("general.alignment", 32)
+    if TRELLIS:
+        w_kv_u32("agention.trellis.state_bits", 15)
     w_kv_str("tokenizer.ggml.model", "gpt2")
     w_kv_str("tokenizer.ggml.pre", "qwen2")
     w_kv_str_arr("tokenizer.ggml.tokens", tokens)
@@ -610,11 +633,13 @@ def write_gguf(path, tensors, tokens, types):
 
 
 def main():
-    global D, FF, HEAD_DIM, NH, NKV, CTX, ARCH, QK_NORM, N_EXPERT, N_EXPERT_USED, SHARED_EXP
+    global D, FF, HEAD_DIM, NH, NKV, CTX, ARCH, QK_NORM, N_EXPERT, N_EXPERT_USED, SHARED_EXP, TRELLIS
     ap = argparse.ArgumentParser()
     ap.add_argument("--quant", choices=["f32", "f16", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1"] + list(K_QUANTS) +
                     ["iq4_nl", "iq4_xs", "iq2_s", "iq2_xxs", "iq2_xs",
-                     "iq3_xxs", "iq3_s", "iq1_s", "iq1_m"],
+                     "iq3_xxs", "iq3_s", "iq1_s", "iq1_m",
+                     "iq2_k", "iq3_k", "iq4_k", "iq5_k", "iq6_k",
+                     "tqk6", "tqk7", "tq2_t", "tqp5", "tqp6", "tqp7"],
                     default="f32")
     ap.add_argument("--arch", choices=["qwen2", "qwen3", "llama"], default="qwen2",
                     help="architecture string (llama -> AUTO interleaved RoPE)")
@@ -641,6 +666,7 @@ def main():
                     help="emit a shared expert (MoE only)")
     args = ap.parse_args()
     ARCH = args.arch
+    TRELLIS = args.quant in TQ_RANDOM
     QK_NORM = args.qk_norm
     N_EXPERT = args.moe
     N_EXPERT_USED = args.moe_used

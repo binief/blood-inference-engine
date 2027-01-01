@@ -29,7 +29,8 @@ typedef struct {
     bool verbose;
     bool debug_logits;
     bool print_ids;
-    int spec_draft; /* >0: lookup-speculation draft length (--spec N) */
+    int spec_draft; /* >0: speculation draft length (--spec N) */
+    const char *draft_model; /* optional draft GGUF for --spec (else n-gram lookup) */
 } opts_t;
 
 static double now_s(void) {
@@ -65,8 +66,11 @@ static void usage(const char *argv0) {
         "  -v, --verbose           model/timing info to stderr\n"
         "      --debug-logits      print top-5 logits after the prompt\n"
         "      --print-ids         print generated token ids to stderr\n"
-        "      --spec N            lookup speculation, draft up to N tokens\n"
-        "                        (greedy only; env BOOD_SPEC=N)\n",
+        "      --spec N            speculative decoding, draft up to N tokens\n"
+        "                        (greedy only; env BOOD_SPEC=N)\n"
+        "      --draft-model PATH  draft model for --spec (classic speculative\n"
+        "                        decoding; else n-gram lookup drafts).\n"
+        "                        Draft vocab must match the target model.\n",
         argv0, argv0, argv0, argv0, argv0);
 }
 
@@ -79,6 +83,7 @@ static bool parse_opts(int argc, char **argv, int start, opts_t *o, const char *
     o->chat = -1; o->rope_mode = BOOD_ROPE_AUTO;
     o->seed = 1234; o->host = "0.0.0.0"; o->port = 8080;
     o->verbose = false; o->debug_logits = false; o->print_ids = false;
+    o->draft_model = NULL;
     { const char *se = getenv("BOOD_SPEC"); o->spec_draft = se ? atoi(se) : 0; }
     for (int i = start + 1; i < argc; i++) {
         const char *a = argv[i];
@@ -113,6 +118,7 @@ static bool parse_opts(int argc, char **argv, int start, opts_t *o, const char *
         else if (!strcmp(a, "--debug-logits")) { o->debug_logits = true; }
         else if (!strcmp(a, "--print-ids")) { o->print_ids = true; }
         else if (!strcmp(a, "--spec")) { o->spec_draft = atoi(ARG_VAL()); }
+        else if (!strcmp(a, "--draft-model")) { o->draft_model = ARG_VAL(); }
         else { fprintf(stderr, "unknown option '%s'\n", a); return false; }
         #undef ARG_VAL
     }
@@ -187,13 +193,38 @@ static int generate(bood_session_t *sess, bood_model_t *m,
     bood_sample_params_t sp = { o->temp, o->top_p, o->top_k,
                                 o->repeat_penalty, o->repeat_last_n };
     uint64_t rng = o->seed ? o->seed : 0x1234567ULL;
-    if (o->spec_draft > 0) {
+    if (o->spec_draft > 0 || o->draft_model) {
         int32_t *outt = (int32_t *)malloc((size_t)(o->predict > 0 ? o->predict : 1) * sizeof(int32_t));
         uint64_t stats[3] = {0, 0, 0};
         double pf = 0, dc = 0;
-        int gen = bood_generate_spec(sess, prompt_toks, n_prompt, o->predict,
-                                     &sp, &rng, o->spec_draft, outt,
-                                     stats, &pf, &dc);
+        bood_model_t *dm = NULL;
+        bood_session_t *ds = NULL;
+        if (o->draft_model) {
+            char err[256] = {0};
+            if (bood_model_load(o->draft_model, &dm, err, sizeof err) != 0 || !dm ||
+                dm->vocab_size != m->vocab_size) {
+                fprintf(stderr, "[bood] draft model %s: %s (vocab must match target %u)\n",
+                        o->draft_model, err, m->vocab_size);
+                if (dm) bood_model_free(dm);
+                free(outt);
+                return -1;
+            }
+            ds = bood_session_new(dm, sess->n_ctx, o->threads, o->rope_mode,
+                                  err, sizeof err);
+            if (!ds) {
+                fprintf(stderr, "[bood] draft session: %s\n", err);
+                bood_model_free(dm);
+                free(outt);
+                return -1;
+            }
+        }
+        int gen = bood_generate_spec_model(sess, ds, prompt_toks, n_prompt,
+                                           o->predict,
+                                           &sp, &rng,
+                                           o->spec_draft > 0 ? o->spec_draft : 4,
+                                           outt, stats, &pf, &dc);
+        if (ds) bood_session_free(ds);
+        if (dm) bood_model_free(dm);
         if (gen < 0) { free(outt); return -1; }
         *prefill_s = pf; *decode_s = dc;
         if (print_out) {

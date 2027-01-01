@@ -425,6 +425,51 @@ Audit §D fixes also landed: README current numbers/limitations,
 `make_tiny_gguf.py --nkv/--ctx`, `reference.py --min-cos`, and the
 `bood.h`/`main.c` warning cleanup.
 
+## Status addendum 2 (pending-items completion branch)
+
+Landed: (1) **Row-panel GEMM** for the `bood_matmat` fallback types
+(F32/F16/Q2_K/Q3_K/IQ-*): weights dequantized once per row per chunk
+into a per-thread float panel, applied to all tokens — Q2_K 4B-shape
+pp768 3.8 → 27.6/28.1 tok/s (7.3×; remaining gap vs Q4_0 pp ~240 is
+scalar-dequant cost in prefill). Fused integer decode kernels for
+Q2_K/Q3_K followed (2-bit expansion + `madd_epi16` against int8
+activations, per-16 correction sums): Q2_K decode 3.8 → ~32.5 tok/s,
+Q3_K decode 3.0 → ~21 tok/s same-shape interleaved. A batched
+integer prefill GEMM for Q2_K/Q3_K remains future work.
+(2) **Grouped MoE prefill**: tokens routed once, gathered per expert,
+`bood_matmat_expert` gate/up → silu-mul → down, weighted axpy at
+`q_buf` stride (shared expert batched too) — MoE fixture pp768
+376/398 → 570/587 tok/s interleaved (+48%), decode unchanged.
+(3) **Draft-model speculation** (`--draft-model PATH`, `--spec N`):
+`bood_generate_spec_model` shares the n-gram verify loop; the draft
+session resyncs KV by re-feeding accepted history (rejected drafts
+overwritten, no rollback) and the target bonus-token construction
+makes output bit-identical to plain greedy. Validated: self-draft
+100% accept / 4.57 tok/round, wrong-seed draft 0% — both outputs
+identical to plain greedy. (Speedup on real models depends on
+acceptance × cost ratio; unmeasured here.)
+(4) **IQ-K quants** (IQ2_K/IQ3_K/IQ4_K/IQ5_K/IQ6_K, ik ids 137–141)
+and (5) **Agention trellis quants** (TQK6/TQK7/TQ2_T/TQP5/TQP6/TQP7)
+via scalar dequant, literal ports of ik's `dequantize_row_*`
+(verified line-by-line + codebook tables against ik
+ggml-common.h). Trellis disk ids 144–149 collide with ik IQ-KS/
+Q8_K16/32/R8; the loader remaps them to internal ids 162–167 only
+when `agention.trellis.state_bits=15` is present (rejected
+otherwise, and rejected as unsupported without the KV).
+(6) **Q8-KV long-context default**: unset env + `n_ctx ≥ 1024` now
+selects Q8 KV automatically (explicit `BOOD_KV_Q8/Q4` still win,
+`=0` forces F32). Measured at ~1k ctx on the 4B fixture: auto ==
+explicit Q8 (51.7 vs 51.9 tok/s, identical output) vs forced-F32
+47.1; earlier data: +64% at 3936 (≈47 vs ≈29).
+Tried and REVERTED again: Q6_K decode reformulations — a `dpbusd`
+segment-dot (correct, tg ~29→~23) and dual-FMA-accumulator (no
+change, 28.7–30.3 vs 30.0): Q6_K decode is instruction-throughput
+bound in extraction+dotvec (~19 instr/segment), not FMA-latency or
+pure bandwidth (bytes alone predict ~34 tok/s vs measured ~27–30).
+Remaining gates unchanged: pp768 ≥282.75, decode@4k within 15% of
+@256, speculation ≥1.5× on owner corpora; GPU/Blood-FFI/Phase-5
+still blocked on owner hardware.
+
 ## Appendix A — Verified vs hypothesis ledger
 
 | Claim | Grade | Basis |

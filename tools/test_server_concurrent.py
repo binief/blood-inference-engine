@@ -79,7 +79,15 @@ def main():
         ta = threading.Thread(target=worker, args=("A",))
         tb = threading.Thread(target=worker, args=("B",))
         ta.start()
-        time.sleep(0.05)  # A gets a head start; B must join mid-generation
+        # Start B as soon as A's first token streams. (A fixed sleep
+        # raced A's whole ~70ms generation on fast machines, making
+        # the interleave assertion a coin flip; starting on A's first
+        # token leaves B a wide margin to land mid-generation.)
+        deadline = time.time() + 10
+        while not any(t == "A" for t, _, _ in log):
+            if time.time() > deadline:
+                raise RuntimeError("request A produced no first token")
+            time.sleep(0.002)
         tb.start()
 
         with urllib.request.urlopen(base + "/health", timeout=10) as r:

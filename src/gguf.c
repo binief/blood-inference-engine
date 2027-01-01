@@ -223,6 +223,31 @@ int bood_model_load(const char *path, bood_model_t **out,
     }
     if (r.err) FAIL("truncated/corrupt GGUF tensor directory");
 
+    /* Agention trellis GGUFs store TQ types under on-disk ids 144-149,
+       colliding with ik IQ4_KS/IQ2_KS/IQ4_KSS/Q8_K16/Q8_K32/Q8_KR8; the
+       agention.trellis.state_bits KV (must be 15) disambiguates them.
+       Remap to internal TQ ids before any size/type validation. */
+    {
+        uint64_t state_bits = 0;
+        if (bood_kv_u64(m, "agention.trellis.state_bits", &state_bits)) {
+            if (state_bits != 15)
+                FAIL("unsupported agention.trellis.state_bits: %llu (need 15)",
+                     (unsigned long long)state_bits);
+            for (uint32_t i = 0; i < m->n_tensors; i++) {
+                uint32_t *tp = &m->tensors[i].type;
+                switch (*tp) {
+                case 144: *tp = BOOD_GGML_TQ2_T; break;
+                case 145: *tp = BOOD_GGML_TQK6; break;
+                case 146: *tp = BOOD_GGML_TQK7; break;
+                case 147: *tp = BOOD_GGML_TQP5; break;
+                case 148: *tp = BOOD_GGML_TQP6; break;
+                case 149: *tp = BOOD_GGML_TQP7; break;
+                default: break;
+                }
+            }
+        }
+    }
+
     uint64_t alignment = 32;
     bood_kv_u64(m, "general.alignment", &alignment);
     if (alignment == 0 || alignment > 4096) alignment = 32;
@@ -378,7 +403,7 @@ int bood_model_load(const char *path, bood_model_t **out,
     const bood_tensor_t *out_w = m->output ? m->output : m->tok_embd;
     if (!bood_ggml_supported(out_w->type)) {
         FAIL("unsupported tensor type %u for '%s' (supported: F32/F16, "
-             "Q4_0/Q4_1/Q5_0/Q5_1/Q8_0, Q2_K..Q6_K, IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S/IQ4_NL/IQ4_XS)", out_w->type, out_w->name);
+             "Q4_0/Q4_1/Q5_0/Q5_1/Q8_0, Q2_K..Q6_K, IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S/IQ4_NL/IQ4_XS/IQ2_K..IQ6_K/TQK6/TQK7/TQ2_T/TQP5..7)", out_w->type, out_w->name);
     }
     for (uint32_t i = 0; i < m->n_layer; i++) {
         const bood_layer_t *L = &m->layers[i];
@@ -392,7 +417,7 @@ int bood_model_load(const char *path, bood_model_t **out,
             if (!ws[j]) continue;
             if (!bood_ggml_supported(ws[j]->type)) {
                 FAIL("unsupported tensor type %u for '%s' (supported: F32/F16, "
-                     "Q4_0/Q4_1/Q5_0/Q5_1/Q8_0, Q2_K..Q6_K, IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S/IQ4_NL/IQ4_XS)", ws[j]->type, ws[j]->name);
+                     "Q4_0/Q4_1/Q5_0/Q5_1/Q8_0, Q2_K..Q6_K, IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S/IQ4_NL/IQ4_XS/IQ2_K..IQ6_K/TQK6/TQK7/TQ2_T/TQP5..7)", ws[j]->type, ws[j]->name);
             }
         }
         /* shared-expert scratch buffers are sized by n_ff; reject
