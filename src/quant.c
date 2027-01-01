@@ -695,9 +695,46 @@ static void matvec_q8_0(const bood_tensor_t *w, const float *x, float *y,
 #if defined(__AVX2__)
         __m256 acc = _mm256_setzero_ps();
 #if defined(__AVX512VNNI__) && defined(__AVX512VL__)
-        float corr = 0.0f; /* -128 * sum_qx correction (unsigned dpbusd) */
+        /* Correction in 8-block groups: vector fmadd over sc[8] x
+           qsum[8] instead of scalar ops per block (harness: +12%
+           streaming). Tail blocks (<8) use the scalar corr below. */
+        __m256 corrv = _mm256_setzero_ps();
+        float corr = 0.0f; /* -128 * sum_qx tail corrections */
 #endif
-        for (int64_t b = 0; b < nb; b++) {
+        int64_t b = 0;
+        for (; b + 8 <= nb; b += 8) {
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+            float scs[8];
+#endif
+            for (int i = 0; i < 8; i++) {
+                int64_t bb = b + i;
+                const uint8_t *pfp = wr + (bb + 8) * 34; /* ~272B ahead */
+                if (bb + 8 < nb) {
+                    _mm_prefetch((const char *)pfp, _MM_HINT_T0);
+                    _mm_prefetch((const char *)(pfp + 64), _MM_HINT_T0);
+                    _mm_prefetch((const char *)(pfp + 128), _MM_HINT_T0);
+                }
+                const int8_t *qw = (const int8_t *)(wr + bb * 34 + 2);
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+                __m256i dv = dotvec_vnni256(prep_q8_vnni256(qw), qx + bb * 32);
+#else
+                __m256i w0 = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)qw));
+                __m256i w1 = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(qw + 16)));
+                __m256i dv = dotvec_epi16_avx2(w0, w1, qx + bb * 32);
+#endif
+                float sc = rd_f16(wr + bb * 34) * qs[bb];
+                acc = fmadd256_ps(_mm256_set1_ps(sc), _mm256_cvtepi32_ps(dv), acc);
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+                scs[i] = sc;
+#endif
+            }
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+            corrv = fmadd256_ps(_mm256_loadu_ps(scs),
+                                _mm256_cvtepi32_ps(_mm256_loadu_si256((const __m256i *)(qsum + b))),
+                                corrv);
+#endif
+        }
+        for (; b < nb; b++) {
             const int8_t *qw = (const int8_t *)(wr + b * 34 + 2);
 #if defined(__AVX512VNNI__) && defined(__AVX512VL__)
             __m256i dv = dotvec_vnni256(prep_q8_vnni256(qw), qx + b * 32);
@@ -713,7 +750,7 @@ static void matvec_q8_0(const bood_tensor_t *w, const float *x, float *y,
 #endif
         }
 #if defined(__AVX512VNNI__) && defined(__AVX512VL__)
-        y[r] = hsum256(acc) + corr;
+        y[r] = hsum256(acc) - 128.0f * hsum256(corrv) + corr;
 #else
         y[r] = hsum256(acc);
 #endif
@@ -743,9 +780,44 @@ static void matvec_q4_0(const bood_tensor_t *w, const float *x, float *y,
 #if defined(__AVX2__)
         __m256 acc = _mm256_setzero_ps();
 #if defined(__AVX512VNNI__) && defined(__AVX512VL__)
-        float corr = 0.0f; /* -8 * sum_qx correction (unsigned dpbusd) */
+        /* Correction in 8-block groups (see matvec_q8_0). */
+        __m256 corrv = _mm256_setzero_ps();
+        float corr = 0.0f; /* -8 * sum_qx tail corrections */
 #endif
-        for (int64_t b = 0; b < nb; b++) {
+        int64_t b = 0;
+        for (; b + 8 <= nb; b += 8) {
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+            float scs[8];
+#endif
+            for (int i = 0; i < 8; i++) {
+                int64_t bb = b + i;
+                const uint8_t *pfp = wr + (bb + 16) * 18; /* ~288B ahead */
+                if (bb + 16 < nb) {
+                    _mm_prefetch((const char *)pfp, _MM_HINT_T0);
+                    _mm_prefetch((const char *)(pfp + 64), _MM_HINT_T0);
+                    _mm_prefetch((const char *)(pfp + 128), _MM_HINT_T0);
+                }
+                const uint8_t *qw = wr + bb * 18 + 2;
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+                __m256i dv = dotvec_vnni256(prep_q4_0_vnni(qw), qx + bb * 32);
+#else
+                __m256i wp0, wp1;
+                prep_q4_0_avx2(qw, &wp0, &wp1);
+                __m256i dv = dotvec_epi16_avx2(wp0, wp1, qx + bb * 32);
+#endif
+                float sc = rd_f16(wr + bb * 18) * qs[bb];
+                acc = fmadd256_ps(_mm256_set1_ps(sc), _mm256_cvtepi32_ps(dv), acc);
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+                scs[i] = sc;
+#endif
+            }
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+            corrv = fmadd256_ps(_mm256_loadu_ps(scs),
+                                _mm256_cvtepi32_ps(_mm256_loadu_si256((const __m256i *)(qsum + b))),
+                                corrv);
+#endif
+        }
+        for (; b < nb; b++) {
             const uint8_t *qw = wr + b * 18 + 2;
 #if defined(__AVX512VNNI__) && defined(__AVX512VL__)
             __m256i dv = dotvec_vnni256(prep_q4_0_vnni(qw), qx + b * 32);
@@ -761,7 +833,7 @@ static void matvec_q4_0(const bood_tensor_t *w, const float *x, float *y,
 #endif
         }
 #if defined(__AVX512VNNI__) && defined(__AVX512VL__)
-        y[r] = hsum256(acc) + corr;
+        y[r] = hsum256(acc) - 8.0f * hsum256(corrv) + corr;
 #else
         y[r] = hsum256(acc);
 #endif
@@ -796,8 +868,38 @@ static void matvec_q4_1(const bood_tensor_t *w, const float *x, float *y,
         const uint8_t *wr = W + r * nb * 20;
 #if defined(__AVX2__)
         __m256 acc = _mm256_setzero_ps();
-        float corr = 0.0f; /* qs*mw*sum_qx terms (value = d*q + m) */
-        for (int64_t b = 0; b < nb; b++) {
+        /* qs*mw*sum_qx terms (value = d*q + m), accumulated in
+           8-block groups (see matvec_q8_0). */
+        __m256 corrv = _mm256_setzero_ps();
+        float corr = 0.0f; /* tail blocks (<8) */
+        int64_t b = 0;
+        for (; b + 8 <= nb; b += 8) {
+            float cs[8];
+            for (int i = 0; i < 8; i++) {
+                int64_t bb = b + i;
+                const uint8_t *pfp = wr + (bb + 14) * 20; /* ~280B ahead */
+                if (bb + 14 < nb) {
+                    _mm_prefetch((const char *)pfp, _MM_HINT_T0);
+                    _mm_prefetch((const char *)(pfp + 64), _MM_HINT_T0);
+                    _mm_prefetch((const char *)(pfp + 128), _MM_HINT_T0);
+                }
+                float dw = rd_f16(wr + bb * 20), mw = rd_f16(wr + bb * 20 + 2);
+                const uint8_t *qw = wr + bb * 20 + 4;
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+                __m256i dv = dotvec_vnni256(prep_q4_1_vnni256(qw), qx + bb * 32);
+#else
+                __m256i wp0, wp1;
+                prep_q4_1_avx2(qw, &wp0, &wp1);
+                __m256i dv = dotvec_epi16_avx2(wp0, wp1, qx + bb * 32);
+#endif
+                acc = fmadd256_ps(_mm256_set1_ps(qs[bb] * dw), _mm256_cvtepi32_ps(dv), acc);
+                cs[i] = qs[bb] * mw;
+            }
+            corrv = fmadd256_ps(_mm256_loadu_ps(cs),
+                                _mm256_cvtepi32_ps(_mm256_loadu_si256((const __m256i *)(qsum + b))),
+                                corrv);
+        }
+        for (; b < nb; b++) {
             float dw = rd_f16(wr + b * 20), mw = rd_f16(wr + b * 20 + 2);
             const uint8_t *qw = wr + b * 20 + 4;
 #if defined(__AVX512VNNI__) && defined(__AVX512VL__)
@@ -810,7 +912,7 @@ static void matvec_q4_1(const bood_tensor_t *w, const float *x, float *y,
             acc = fmadd256_ps(_mm256_set1_ps(qs[b] * dw), _mm256_cvtepi32_ps(dv), acc);
             corr += qs[b] * mw * (float)qsum[b];
         }
-        y[r] = hsum256(acc) + corr;
+        y[r] = hsum256(acc) + hsum256(corrv) + corr;
 #else
         float s = 0.0f;
         for (int64_t b = 0; b < nb; b++) {
@@ -842,8 +944,42 @@ static void matvec_q5_0(const bood_tensor_t *w, const float *x, float *y,
         const uint8_t *wr = W + r * nb * 22;
 #if defined(__AVX2__)
         __m256 acc = _mm256_setzero_ps();
-        float corr = 0.0f; /* -16 * sum_qx corrections (value = d*(q-16)) */
-        for (int64_t b = 0; b < nb; b++) {
+        /* -16 * sum_qx corrections (value = d*(q-16)), in 8-block
+           groups (see matvec_q8_0). */
+        __m256 corrv = _mm256_setzero_ps();
+        float corr = 0.0f; /* tail blocks (<8) */
+        int64_t b = 0;
+        for (; b + 8 <= nb; b += 8) {
+            float scs[8];
+            for (int i = 0; i < 8; i++) {
+                int64_t bb = b + i;
+                const uint8_t *pfp = wr + (bb + 13) * 22; /* ~286B ahead */
+                if (bb + 13 < nb) {
+                    _mm_prefetch((const char *)pfp, _MM_HINT_T0);
+                    _mm_prefetch((const char *)(pfp + 64), _MM_HINT_T0);
+                    _mm_prefetch((const char *)(pfp + 128), _MM_HINT_T0);
+                }
+                float dw = rd_f16(wr + bb * 22);
+                uint32_t qh; memcpy(&qh, wr + bb * 22 + 2, 4);
+                uint8_t vals[32];
+                build_q5_vals(qh, wr + bb * 22 + 6, vals);
+                const int8_t *qb = qx + bb * 32;
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+                __m256i dv = dotvec_vnni256(prep_u8x32_vnni256(vals), qb);
+#else
+                __m256i w0 = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *)vals));
+                __m256i w1 = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *)(vals + 16)));
+                __m256i dv = dotvec_epi16_avx2(w0, w1, qb);
+#endif
+                float sc = qs[bb] * dw;
+                acc = fmadd256_ps(_mm256_set1_ps(sc), _mm256_cvtepi32_ps(dv), acc);
+                scs[i] = sc;
+            }
+            corrv = fmadd256_ps(_mm256_loadu_ps(scs),
+                                _mm256_cvtepi32_ps(_mm256_loadu_si256((const __m256i *)(qsum + b))),
+                                corrv);
+        }
+        for (; b < nb; b++) {
             float dw = rd_f16(wr + b * 22);
             uint32_t qh; memcpy(&qh, wr + b * 22 + 2, 4);
             uint8_t vals[32];
@@ -860,7 +996,7 @@ static void matvec_q5_0(const bood_tensor_t *w, const float *x, float *y,
             acc = fmadd256_ps(_mm256_set1_ps(sc), _mm256_cvtepi32_ps(dv), acc);
             corr -= sc * 16.0f * (float)qsum[b];
         }
-        y[r] = hsum256(acc) + corr;
+        y[r] = hsum256(acc) - 16.0f * hsum256(corrv) + corr;
 #else
         float s = 0.0f;
         for (int64_t b = 0; b < nb; b++) {
@@ -891,8 +1027,41 @@ static void matvec_q5_1(const bood_tensor_t *w, const float *x, float *y,
         const uint8_t *wr = W + r * nb * 24;
 #if defined(__AVX2__)
         __m256 acc = _mm256_setzero_ps();
-        float corr = 0.0f; /* qs*mw*sum_qx terms (value = d*q + m) */
-        for (int64_t b = 0; b < nb; b++) {
+        /* qs*mw*sum_qx terms (value = d*q + m), in 8-block groups
+           (see matvec_q8_0). */
+        __m256 corrv = _mm256_setzero_ps();
+        float corr = 0.0f; /* tail blocks (<8) */
+        int64_t b = 0;
+        for (; b + 8 <= nb; b += 8) {
+            float cs[8];
+            for (int i = 0; i < 8; i++) {
+                int64_t bb = b + i;
+                const uint8_t *pfp = wr + (bb + 12) * 24; /* ~288B ahead */
+                if (bb + 12 < nb) {
+                    _mm_prefetch((const char *)pfp, _MM_HINT_T0);
+                    _mm_prefetch((const char *)(pfp + 64), _MM_HINT_T0);
+                    _mm_prefetch((const char *)(pfp + 128), _MM_HINT_T0);
+                }
+                float dw = rd_f16(wr + bb * 24), mw = rd_f16(wr + bb * 24 + 2);
+                uint32_t qh; memcpy(&qh, wr + bb * 24 + 4, 4);
+                uint8_t vals[32];
+                build_q5_vals(qh, wr + bb * 24 + 8, vals);
+                const int8_t *qb = qx + bb * 32;
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+                __m256i dv = dotvec_vnni256(prep_u8x32_vnni256(vals), qb);
+#else
+                __m256i w0 = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *)vals));
+                __m256i w1 = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *)(vals + 16)));
+                __m256i dv = dotvec_epi16_avx2(w0, w1, qb);
+#endif
+                acc = fmadd256_ps(_mm256_set1_ps(qs[bb] * dw), _mm256_cvtepi32_ps(dv), acc);
+                cs[i] = qs[bb] * mw;
+            }
+            corrv = fmadd256_ps(_mm256_loadu_ps(cs),
+                                _mm256_cvtepi32_ps(_mm256_loadu_si256((const __m256i *)(qsum + b))),
+                                corrv);
+        }
+        for (; b < nb; b++) {
             float dw = rd_f16(wr + b * 24), mw = rd_f16(wr + b * 24 + 2);
             uint32_t qh; memcpy(&qh, wr + b * 24 + 4, 4);
             uint8_t vals[32];
@@ -908,7 +1077,7 @@ static void matvec_q5_1(const bood_tensor_t *w, const float *x, float *y,
             acc = fmadd256_ps(_mm256_set1_ps(qs[b] * dw), _mm256_cvtepi32_ps(dv), acc);
             corr += qs[b] * mw * (float)qsum[b];
         }
-        y[r] = hsum256(acc) + corr;
+        y[r] = hsum256(acc) + hsum256(corrv) + corr;
 #else
         float s = 0.0f;
         for (int64_t b = 0; b < nb; b++) {
@@ -944,6 +1113,10 @@ static void matvec_q4_k(const bood_tensor_t *w, const float *x, float *y,
         float corr = 0.0f; /* -B*sum_qx terms (value = A*q - B) */
         for (int64_t sb = 0; sb < nsb; sb++) {
             const uint8_t *blk = wr + sb * 144;
+            if (sb + 2 < nsb) { /* prefetch ~288B ahead */
+                _mm_prefetch((const char *)(blk + 288), _MM_HINT_T0);
+                _mm_prefetch((const char *)(blk + 352), _MM_HINT_T0);
+            }
             float d = rd_f16(blk), dm = rd_f16(blk + 2);
             const uint8_t *scales = blk + 4, *qsptr = blk + 16;
             for (int g = 0; g < 4; g++) {
@@ -1013,6 +1186,10 @@ static void matvec_q5_k(const bood_tensor_t *w, const float *x, float *y,
         float corr = 0.0f; /* -B*sum_qx terms (value = A*q - B) */
         for (int64_t sb = 0; sb < nsb; sb++) {
             const uint8_t *blk = wr + sb * 176;
+            if (sb + 2 < nsb) { /* prefetch ~352B ahead */
+                _mm_prefetch((const char *)(blk + 352), _MM_HINT_T0);
+                _mm_prefetch((const char *)(blk + 416), _MM_HINT_T0);
+            }
             float d = rd_f16(blk), dm = rd_f16(blk + 2);
             const uint8_t *scales = blk + 4, *qh = blk + 16, *qsptr = blk + 48;
             for (int g = 0; g < 4; g++) {
@@ -1118,6 +1295,10 @@ static void matvec_q6_k(const bood_tensor_t *w, const float *x, float *y,
         __m256 acc = _mm256_setzero_ps();
         for (int64_t sb = 0; sb < nsb; sb++) {
             const uint8_t *blk = wr + sb * 210;
+            if (sb + 2 < nsb) { /* prefetch ~420B ahead */
+                _mm_prefetch((const char *)(blk + 420), _MM_HINT_T0);
+                _mm_prefetch((const char *)(blk + 484), _MM_HINT_T0);
+            }
             float d = rd_f16(blk + 208);
             const uint8_t *ql = blk, *qh = blk + 128;
             const int8_t *sc = (const int8_t *)(blk + 192);
