@@ -398,16 +398,18 @@ static int stream_finish(stream_ctx_t *s, const char *finish_reason) {
    request owns a session from a small pool; the scheduler advances
    every generating request by one token per round, so a new request
    gets its prefill and starts streaming without waiting for earlier
-   generations to finish. Prefill still blocks the loop (chunked
-   prefill is future work) and evaluations run sequentially on the
-   shared OpenMP pool, so aggregate token throughput is unchanged —
+   generations to finish. Prefill is chunked too: each round advances
+   a prefilling request by one BOOD_PREFILL_CHUNK slice, so a long
+   prompt stalls peers by at most one slice instead of its whole
+   prefill. Evaluations still run sequentially on the shared OpenMP
+   pool, so aggregate token throughput is unchanged —
    this buys latency/fairness under concurrent clients, not FLOPs.
    The pool is capped so total KV-cache memory stays bounded
    (~1 GiB across sessions, 1..4 sessions). */
 #define BOOD_MAX_CLIENTS 16
 #define BOOD_MAX_REQ (1u << 20)
 
-typedef enum { CL_FREE, CL_READ, CL_QUEUED, CL_GEN } cl_state_t;
+typedef enum { CL_FREE, CL_READ, CL_QUEUED, CL_PREFILL, CL_GEN } cl_state_t;
 
 typedef struct {
     int fd;
@@ -417,12 +419,12 @@ typedef struct {
     size_t len;
     long content_length;
     bool headers_done;
-    /* parsed job (CL_QUEUED/CL_GEN) */
+    /* parsed job (CL_QUEUED/CL_PREFILL/CL_GEN) */
     char *prompt;
     bool is_chat, stream;
     bood_sample_params_t sp;
     int max_tokens;
-    /* generation state (CL_GEN) */
+    /* generation state (CL_PREFILL/CL_GEN) */
     bood_session_t *sess;
     int32_t *ptoks;
     uint32_t nptoks;
@@ -431,6 +433,7 @@ typedef struct {
     uint64_t rng;
     const float *logits;
     uint32_t eval_pos; /* position for the next bood_eval_token */
+    uint32_t prefill_pos; /* prompt tokens prefilled so far (CL_PREFILL) */
     int32_t done;      /* completion tokens produced so far */
     char *out;         /* non-stream text accumulation */
     uint32_t out_len, out_cap;
@@ -515,7 +518,10 @@ static void client_finish(server_t *S, client_t *c, const char *finish_reason) {
     client_close(S, c);
 }
 
-/* CL_QUEUED -> CL_GEN: take a pool session, tokenize, prefill.
+/* CL_QUEUED -> CL_PREFILL: take a pool session, tokenize, prep
+   history. The prompt itself is prefilled incrementally by
+   client_prefill_step (one BOOD_PREFILL_CHUNK slice per scheduler
+   round) so a long prompt cannot stall other clients' streams.
    On failure the client gets the same 500 the old single-flight
    server sent (streaming headers are sent lazily, so none have
    gone out yet) and is closed. */
@@ -536,14 +542,29 @@ static void client_try_start(server_t *S, client_t *c) {
     c->hist_n = nptoks;
     c->rng = 0x5eed1234ULL;
     c->logits = NULL;
-    if (nptoks > 0 && bood_eval_prompt(c->sess, c->ptoks, nptoks, 0, &c->logits) != 0) {
+    c->eval_pos = nptoks;
+    c->done = 0;
+    c->prefill_pos = 0;
+    /* Empty prompts skip prefill (eval_prompt requires >= 1 token)
+       and finish immediately in CL_GEN with no logits. */
+    c->state = nptoks > 0 ? CL_PREFILL : CL_GEN;
+}
+
+/* Advance one prefilling client by one BOOD_PREFILL_CHUNK slice;
+   on the final slice the state flips to CL_GEN. Slice boundaries
+   align with the engine's own prefill chunking (batch_cap), so
+   results are identical to a whole-prompt prefill. */
+static void client_prefill_step(server_t *S, client_t *c) {
+    uint32_t slice = c->nptoks - c->prefill_pos;
+    if (slice > BOOD_PREFILL_CHUNK) slice = BOOD_PREFILL_CHUNK;
+    if (bood_eval_prompt(c->sess, c->ptoks + c->prefill_pos, slice,
+                         c->prefill_pos, &c->logits) != 0) {
         respond_error(c->fd, 500, "generation failed (tokenizer or ctx?)");
         client_close(S, c);
         return;
     }
-    c->eval_pos = nptoks;
-    c->done = 0;
-    c->state = CL_GEN;
+    c->prefill_pos += slice;
+    if (c->prefill_pos >= c->nptoks) c->state = CL_GEN;
 }
 
 /* Advance one generating client by one token (mirrors the old
@@ -717,21 +738,24 @@ int bood_server_run(bood_model_t *m, const char *host, int port,
     fflush(stderr);
 
     while (1) {
-        /* scheduler: start queued jobs (prefill), then one token
-           per generating client */
+        /* scheduler: start queued jobs, advance each prefilling
+           client by one chunk slice, then one token per generating
+           client (a client whose final slice lands this round also
+           produces its first token below) */
         for (int i = 0; i < BOOD_MAX_CLIENTS; i++) {
             client_t *c = &S->clients[i];
             if (c->state == CL_QUEUED) client_try_start(S, c);
         }
         for (int i = 0; i < BOOD_MAX_CLIENTS; i++) {
             client_t *c = &S->clients[i];
+            if (c->state == CL_PREFILL) client_prefill_step(S, c);
             if (c->state == CL_GEN) client_gen_step(S, c);
         }
         bool cpu_work = false, free_slot = false;
         for (int i = 0; i < BOOD_MAX_CLIENTS; i++) {
             cl_state_t st = S->clients[i].state;
             if (st == CL_FREE) free_slot = true;
-            else if (st == CL_GEN) cpu_work = true;
+            else if (st == CL_GEN || st == CL_PREFILL) cpu_work = true;
         }
         struct pollfd pfds[BOOD_MAX_CLIENTS + 1];
         client_t *owners[BOOD_MAX_CLIENTS + 1];
