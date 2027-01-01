@@ -437,6 +437,7 @@ typedef struct {
     int32_t done;      /* completion tokens produced so far */
     char *out;         /* non-stream text accumulation */
     uint32_t out_len, out_cap;
+    bool cache_saved;  /* client_finish already saved the slot prefix */
     stream_ctx_t sctx; /* streaming state (fd/model borrowed) */
 } client_t;
 
@@ -450,13 +451,26 @@ typedef struct {
     bood_session_t *pool[4];
     bool pool_busy[4];
     int n_pool, max_pool;
+    /* Prompt cache (R6): per-slot token prefix whose KV is resident
+       in that session. On acquire we take the idle slot with the
+       longest common prefix with the new prompt and prefill only
+       the remainder — multi-turn chat reuses everything but the
+       newest turn. Disabled by BOOD_NO_PROMPT_CACHE=1. */
+    int32_t *pool_prefix[4];
+    uint32_t pool_prefix_n[4];
+    bool cache_enabled;
     client_t clients[BOOD_MAX_CLIENTS];
 } server_t;
 
 static void client_close(server_t *S, client_t *c) {
     if (c->sess) {
         for (int i = 0; i < S->n_pool; i++)
-            if (S->pool[i] == c->sess) S->pool_busy[i] = false;
+            if (S->pool[i] == c->sess) {
+                S->pool_busy[i] = false;
+                /* Error exits never saved a prefix: the slot's KV no
+                   longer matches any recorded token sequence. */
+                if (!c->cache_saved) S->pool_prefix_n[i] = 0;
+            }
     }
     if (c->fd >= 0) close(c->fd);
     free(c->req); free(c->prompt); free(c->ptoks); free(c->history);
@@ -466,9 +480,28 @@ static void client_close(server_t *S, client_t *c) {
     c->state = CL_FREE;
 }
 
-static bood_session_t *pool_acquire(server_t *S) {
-    for (int i = 0; i < S->n_pool; i++)
-        if (!S->pool_busy[i]) { S->pool_busy[i] = true; return S->pool[i]; }
+/* Take an idle slot (longest cached-prefix match with ptoks wins),
+   or grow the pool. *reuse_out gets the common-prefix length whose
+   KV is already resident in the returned session. */
+static bood_session_t *pool_acquire(server_t *S, const int32_t *ptoks,
+                                     uint32_t nptoks, uint32_t *reuse_out) {
+    *reuse_out = 0;
+    int best = -1;
+    uint32_t best_n = 0;
+    for (int i = 0; i < S->n_pool; i++) {
+        if (S->pool_busy[i]) continue;
+        uint32_t n = 0;
+        if (S->cache_enabled && S->pool_prefix[i]) {
+            uint32_t lim = S->pool_prefix_n[i] < nptoks ? S->pool_prefix_n[i] : nptoks;
+            while (n < lim && S->pool_prefix[i][n] == ptoks[n]) n++;
+        }
+        if (best < 0 || n > best_n) { best = i; best_n = n; }
+    }
+    if (best >= 0) {
+        S->pool_busy[best] = true;
+        *reuse_out = best_n;
+        return S->pool[best];
+    }
     if (S->n_pool < S->max_pool) {
         char err[256];
         bood_session_t *s = bood_session_new(S->m, S->n_ctx, S->n_threads,
@@ -477,6 +510,8 @@ static bood_session_t *pool_acquire(server_t *S) {
         int i = S->n_pool++;
         S->pool[i] = s;
         S->pool_busy[i] = true;
+        S->pool_prefix[i] = NULL;
+        S->pool_prefix_n[i] = 0;
         return s;
     }
     return NULL; /* pool exhausted: caller stays queued */
@@ -515,6 +550,27 @@ static void client_finish(server_t *S, client_t *c, const char *finish_reason) {
         respond_json(c->fd, 200, resp);
         free(esc); free(resp);
     }
+    /* Prompt cache: record the evaluated token prefix now resident
+       in this slot (prompt + generated tokens that were actually
+       evaluated — the last generated token is excluded because
+       finish happens before its eval on the length path). */
+    if (c->sess && S->cache_enabled) {
+        uint32_t save_n = (c->state == CL_PREFILL) ? c->prefill_pos
+                        : (c->hist_n < c->eval_pos ? c->hist_n : c->eval_pos);
+        for (int i = 0; i < S->n_pool; i++)
+            if (S->pool[i] == c->sess) {
+                int32_t *pfx = NULL;
+                if (save_n > 0 && c->history) {
+                    pfx = (int32_t *)malloc(save_n * sizeof(int32_t));
+                    if (pfx) memcpy(pfx, c->history, save_n * sizeof(int32_t));
+                }
+                free(S->pool_prefix[i]);
+                S->pool_prefix[i] = pfx;
+                S->pool_prefix_n[i] = pfx ? save_n : 0;
+                break;
+            }
+        c->cache_saved = true;
+    }
     client_close(S, c);
 }
 
@@ -526,15 +582,22 @@ static void client_finish(server_t *S, client_t *c, const char *finish_reason) {
    server sent (streaming headers are sent lazily, so none have
    gone out yet) and is closed. */
 static void client_try_start(server_t *S, client_t *c) {
-    c->sess = pool_acquire(S);
-    if (!c->sess) return; /* stay queued until a session frees */
-    uint32_t nptoks = 0;
-    if (bood_tokenize(S->m, c->prompt, false, &c->ptoks, &nptoks) != 0) {
-        respond_error(c->fd, 500, "generation failed (tokenizer or ctx?)");
-        client_close(S, c);
-        return;
+    /* Tokenize before acquiring: the prompt-cache match needs the
+       token ids. Tokens are kept across retries while queued. */
+    if (!c->ptoks) {
+        uint32_t nptoks = 0;
+        if (bood_tokenize(S->m, c->prompt, false, &c->ptoks, &nptoks) != 0) {
+            respond_error(c->fd, 500, "generation failed (tokenizer or ctx?)");
+            client_close(S, c);
+            return;
+        }
+        c->nptoks = nptoks;
+        if (!c->ptoks) c->ptoks = (int32_t *)malloc(sizeof(int32_t)); /* empty-prompt sentinel */
     }
-    c->nptoks = nptoks;
+    uint32_t reuse = 0;
+    c->sess = pool_acquire(S, c->ptoks, c->nptoks, &reuse);
+    if (!c->sess) return; /* stay queued until a session frees */
+    uint32_t nptoks = c->nptoks;
     if (nptoks + (uint32_t)c->max_tokens > c->sess->n_ctx)
         c->max_tokens = c->sess->n_ctx > nptoks ? (int)(c->sess->n_ctx - nptoks) : 0;
     c->history = (int32_t *)malloc((nptoks + (uint32_t)c->max_tokens + 16) * sizeof(int32_t));
@@ -544,7 +607,15 @@ static void client_try_start(server_t *S, client_t *c) {
     c->logits = NULL;
     c->eval_pos = nptoks;
     c->done = 0;
-    c->prefill_pos = 0;
+    /* Prompt cache: skip the resident prefix. An exact-prefix hit
+       still re-evaluates the last token (one token of prefill) —
+       the session's logits may lag the cached sequence by one
+       generated token, and re-evaluating rewrites identical KV. */
+    uint32_t skip = reuse;
+    if (skip >= nptoks && nptoks > 0) skip = nptoks - 1;
+    if (skip > 0)
+        fprintf(stderr, "[bood] prompt cache: reused %u/%u tokens\n", skip, nptoks);
+    c->prefill_pos = skip;
     /* Empty prompts skip prefill (eval_prompt requires >= 1 token)
        and finish immediately in CL_GEN with no logits. */
     c->state = nptoks > 0 ? CL_PREFILL : CL_GEN;
@@ -716,6 +787,7 @@ int bood_server_run(bood_model_t *m, const char *host, int port,
         int mp = kv_bytes ? (int)((1024ull << 20) / kv_bytes) : 4;
         S->max_pool = mp < 1 ? 1 : mp > 4 ? 4 : mp;
     }
+    S->cache_enabled = getenv("BOOD_NO_PROMPT_CACHE") == NULL;
     for (int i = 0; i < BOOD_MAX_CLIENTS; i++) S->clients[i].fd = -1;
 
     int fd = socket(AF_INET, SOCK_STREAM, 0);
