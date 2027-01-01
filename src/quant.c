@@ -988,6 +988,38 @@ static void matvec_q5_k(const bood_tensor_t *w, const float *x, float *y,
 
 /* Q6_K: 16-element segments with signed int8 scales; scalar integer
    dot per segment of (packed6 - 32) against quantized activations. */
+/* Q6_K: build one 32-element segment's signed values (packed-32)
+   from the ql nibbles and qh 2-bit fields. SIMD where available:
+   extraction via epi16 shifts + epi8 masks (the shift leaks the
+   neighbouring byte's bits into high positions, which the per-byte
+   mask then clears). Scalar extraction dominated Q6_K decode. */
+static inline void build_q6_seg(const uint8_t *qsrc, const uint8_t *qhh,
+                                int lowshift, int highshift, int8_t *vals) {
+#if defined(__AVX2__)
+    __m256i q = _mm256_loadu_si256((const __m256i *)qsrc);
+    __m256i nib = lowshift ? _mm256_srli_epi16(q, 4) : q;
+    nib = _mm256_and_si256(nib, _mm256_set1_epi8(0x0f));
+    __m256i h = _mm256_loadu_si256((const __m256i *)qhh);
+    __m256i f;
+    switch (highshift) {
+    case 0:  f = h; break;
+    case 2:  f = _mm256_srli_epi16(h, 2); break;
+    case 4:  f = _mm256_srli_epi16(h, 4); break;
+    default: f = _mm256_srli_epi16(h, 6); break; /* highshift == 6 */
+    }
+    f = _mm256_and_si256(f, _mm256_set1_epi8(0x03));
+    __m256i v = _mm256_sub_epi8(_mm256_or_si256(nib, _mm256_slli_epi16(f, 4)),
+                                _mm256_set1_epi8(32));
+    _mm256_storeu_si256((__m256i *)vals, v);
+#else
+    for (int l = 0; l < 32; l++) {
+        int packed = (int)((qsrc[l] >> lowshift) & 0x0f) |
+                     (((qhh[l] >> highshift) & 3) << 4);
+        vals[l] = (int8_t)(packed - 32);
+    }
+#endif
+}
+
 static void matvec_q6_k(const bood_tensor_t *w, const float *x, float *y,
                         int64_t nrow, int64_t ncol) {
     int8_t *qx; float *qs; int32_t *qsum;
@@ -1013,11 +1045,7 @@ static void matvec_q6_k(const bood_tensor_t *w, const float *x, float *y,
                     int64_t actblk = sb * 8 + half * 4 + gg;
                     const int8_t *qxb = qx + actblk * 32;
                     int8_t vals[32];
-                    for (int l = 0; l < 32; l++) {
-                        int packed = (int)((qsrc[l] >> lowshift) & 0x0f) |
-                                     (((qhh[l] >> highshift) & 3) << 4);
-                        vals[l] = (int8_t)(packed - 32);
-                    }
+                    build_q6_seg(qsrc, qhh, lowshift, highshift, vals);
                     int32_t dot0, dot1;
 #if defined(__AVX2__)
                     dot0 = dot8x16_avx2(vals, qxb);
@@ -1389,11 +1417,7 @@ static void matmat_q6_k(const bood_tensor_t *w, const float *x, float *y,
                     int lowshift = (gg / 2) * 4, highshift = gg * 2;
                     int64_t actblk = sb * 8 + half * 4 + gg;
                     int8_t vals[32];
-                    for (int l = 0; l < 32; l++) {
-                        int packed = (int)((qsrc[l] >> lowshift) & 0x0f) |
-                                     (((qhh[l] >> highshift) & 3) << 4);
-                        vals[l] = (int8_t)(packed - 32);
-                    }
+                    build_q6_seg(qsrc, qhh, lowshift, highshift, vals);
                     float A0 = d * (float)sch[gg * 2], A1 = d * (float)sch[gg * 2 + 1];
                     for (uint32_t t = 0; t < ntok; t++) {
                         size_t tok_off = (size_t)t * (size_t)nbact + (size_t)actblk;
