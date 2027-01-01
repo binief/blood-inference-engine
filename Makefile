@@ -34,6 +34,8 @@ test: bood
 	@set -e; \
 	tmp=$$(mktemp -d); \
 	trap 'rm -rf $$tmp' EXIT; \
+	T16=$$(seq -s, 10 10 160); \
+	T40=$$(seq -s, 10 7 283); \
 	for q in f32 f16 q8_0 q4_0 q4_1 q5_0 q5_1; do \
 		$(PYTHON) tools/make_tiny_gguf.py --quant $$q --out $$tmp/tiny-$$q.gguf; \
 	done; \
@@ -56,6 +58,14 @@ test: bood
 	for q in q2_k q3_k q4_k q5_k q6_k; do \
 		$(PYTHON) tools/reference.py $$tmp/tiny-$$q.gguf --bood ./bood --tol 0.08; \
 	done; \
+	$(PYTHON) tools/reference.py $$tmp/tiny-f32.gguf --bood ./bood --tokens $$T40; \
+	$(PYTHON) tools/reference.py $$tmp/tiny-qwen3dec-f32.gguf --bood ./bood --rope auto --tokens $$T40; \
+	$(PYTHON) tools/reference.py $$tmp/tiny-q8_0.gguf --bood ./bood --tol 0.05 --tokens $$T16; \
+	$(PYTHON) tools/reference.py $$tmp/tiny-q8_0.gguf --bood ./bood --tol 0.05 --tokens $$T40; \
+	$(PYTHON) tools/reference.py $$tmp/tiny-q4_0.gguf --bood ./bood --tol 0.05 --tokens $$T16; \
+	$(PYTHON) tools/reference.py $$tmp/tiny-q4_0.gguf --bood ./bood --tol 0.05 --tokens $$T40; \
+	BOOD_KV_Q8=1 $(PYTHON) tools/reference.py $$tmp/tiny-q4_0.gguf --bood ./bood --tol 0.08 --tokens $$T40; \
+	BOOD_KV_Q4=1 $(PYTHON) tools/reference.py $$tmp/tiny-q4_0.gguf --bood ./bood --tol 0.5 --min-cos 0.975 --tokens $$T40; \
 	./bood run -m $$tmp/tiny-q4_0.gguf --prompt-tokens 10,20,30,40,50 \
 		-n 8 --greedy --no-chat -t 2 >/dev/null; \
 	$(PYTHON) tools/test_server.py $$tmp/tiny-q4_0.gguf ./bood; \

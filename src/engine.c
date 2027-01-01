@@ -326,11 +326,24 @@ bood_session_t *bood_session_new(bood_model_t *m, uint32_t n_ctx,
     uint32_t q_dim = m->n_head * m->head_dim;
     uint32_t q_buf = q_dim > m->n_embd ? q_dim : m->n_embd; /* q reused for n_embd-wide outputs too */
     size_t kv_size = (size_t)m->n_layer * n_ctx * kv_dim;
-    { const char *kve = getenv("BOOD_KV_Q8"); s->kv_quant = (kve && atoi(kve) != 0) ? 8 : 0; }
+    { const char *kq4 = getenv("BOOD_KV_Q4"), *kve = getenv("BOOD_KV_Q8");
+      s->kv_quant = (kq4 && atoi(kq4) != 0) ? 4
+                  : (kve && atoi(kve) != 0) ? 8 : 0; }
     if (s->kv_quant == 8) {
         size_t kv_scales = (size_t)m->n_layer * m->n_head_kv * n_ctx;
         s->kv_kq = (int8_t *)malloc(kv_size);
         s->kv_vq = (int8_t *)malloc(kv_size);
+        s->kv_ks = (float *)malloc(kv_scales * sizeof(float));
+        s->kv_vs = (float *)malloc(kv_scales * sizeof(float));
+        s->k_deq = (float *)malloc(m->head_dim * sizeof(float));
+        s->v_deq = (float *)malloc(m->head_dim * sizeof(float));
+    } else if (s->kv_quant == 4) {
+        /* nibble-packed: (head_dim+1)/2 bytes per slice */
+        size_t kv_scales = (size_t)m->n_layer * m->n_head_kv * n_ctx;
+        size_t kv_bytes = (size_t)m->n_layer * m->n_head_kv * n_ctx *
+                          ((m->head_dim + 1) / 2);
+        s->kv_kq = (int8_t *)malloc(kv_bytes);
+        s->kv_vq = (int8_t *)malloc(kv_bytes);
         s->kv_ks = (float *)malloc(kv_scales * sizeof(float));
         s->kv_vs = (float *)malloc(kv_scales * sizeof(float));
         s->k_deq = (float *)malloc(m->head_dim * sizeof(float));
@@ -379,7 +392,7 @@ bood_session_t *bood_session_new(bood_model_t *m, uint32_t n_ctx,
                     powf(m->rope_freq_base, -(float)(2 * i) / (float)m->rope_dim);
     }
 
-    if (((s->kv_quant == 8 && (!s->kv_kq || !s->kv_vq || !s->kv_ks || !s->kv_vs ||
+    if (((s->kv_quant != 0 && (!s->kv_kq || !s->kv_vq || !s->kv_ks || !s->kv_vs ||
                                !s->k_deq || !s->v_deq)) ||
          (s->kv_quant == 0 && (!s->kv_k || !s->kv_v))) ||
         !s->x || !s->x_norm || !s->q || !s->k || !s->v ||
@@ -423,9 +436,16 @@ static inline size_t kv_scale_off(const bood_model_t *m, const bood_session_t *s
                                   uint32_t il, uint32_t kvh, uint32_t pos) {
     return ((size_t)il * m->n_head_kv + kvh) * s->n_ctx + pos;
 }
+/* byte offset in the packed buffers (Q8: head_dim bytes/slice,
+   Q4: (head_dim+1)/2 bytes/slice; F32 mode does not use this) */
+static inline size_t kv_byte_off(const bood_model_t *m, const bood_session_t *s,
+                                 uint32_t il, uint32_t kvh, uint32_t pos) {
+    size_t stride = (s->kv_quant == 4) ? (m->head_dim + 1) / 2 : m->head_dim;
+    return kv_scale_off(m, s, il, kvh, pos) * stride;
+}
 static void kv_store_k(bood_session_t *s, uint32_t il, uint32_t kvh, uint32_t pos,
                        const float *src) {
-    if (s->kv_quant != 8) {
+    if (s->kv_quant == 0) {
         bood_model_t *m = s->model;
         memcpy(s->kv_k + kv_slice_off(m, s, il, kvh, pos), src,
                m->head_dim * sizeof(float));
@@ -435,6 +455,27 @@ static void kv_store_k(bood_session_t *s, uint32_t il, uint32_t kvh, uint32_t po
     uint32_t hd = m->head_dim;
     float amax = 0.0f;
     for (uint32_t i = 0; i < hd; i++) { float a = fabsf(src[i]); if (a > amax) amax = a; }
+    if (s->kv_quant == 4) {
+        /* nibble = signed value + 8 (0..15); byte j holds elems 2j
+           (low nibble) and 2j+1 (high nibble) — the layout the decode
+           fast path expands with unpacklo/hi_epi8 */
+        float scale4 = amax > 0.0f ? amax / 7.0f : 1.0f;
+        s->kv_ks[kv_scale_off(m, s, il, kvh, pos)] = scale4;
+        uint8_t *dst = (uint8_t *)(s->kv_kq + kv_byte_off(m, s, il, kvh, pos));
+        float inv4 = 1.0f / scale4;
+        for (uint32_t i = 0; i < hd; i += 2) {
+            float v0 = roundf(src[i] * inv4);
+            v0 = v0 > 7.0f ? 7.0f : (v0 < -8.0f ? -8.0f : v0);
+            uint32_t q0 = (uint32_t)((int)v0 + 8), q1 = 8;
+            if (i + 1 < hd) {
+                float v1 = roundf(src[i + 1] * inv4);
+                v1 = v1 > 7.0f ? 7.0f : (v1 < -8.0f ? -8.0f : v1);
+                q1 = (uint32_t)((int)v1 + 8);
+            }
+            dst[i / 2] = (uint8_t)(q0 | (q1 << 4));
+        }
+        return;
+    }
     float scale = amax > 0.0f ? amax / 127.0f : 1.0f;
     s->kv_ks[kv_scale_off(m, s, il, kvh, pos)] = scale;
     /* stored biased (v ^ 0x80) so decode can use dpbusd(u8, s8)
@@ -450,7 +491,7 @@ static void kv_store_k(bood_session_t *s, uint32_t il, uint32_t kvh, uint32_t po
 }
 static void kv_store_v(bood_session_t *s, uint32_t il, uint32_t kvh, uint32_t pos,
                        const float *src) {
-    if (s->kv_quant != 8) {
+    if (s->kv_quant == 0) {
         bood_model_t *m = s->model;
         memcpy(s->kv_v + kv_slice_off(m, s, il, kvh, pos), src,
                m->head_dim * sizeof(float));
@@ -460,6 +501,25 @@ static void kv_store_v(bood_session_t *s, uint32_t il, uint32_t kvh, uint32_t po
     uint32_t hd = m->head_dim;
     float amax = 0.0f;
     for (uint32_t i = 0; i < hd; i++) { float a = fabsf(src[i]); if (a > amax) amax = a; }
+    if (s->kv_quant == 4) {
+        /* same nibble layout as K (see kv_store_k) */
+        float scale4 = amax > 0.0f ? amax / 7.0f : 1.0f;
+        s->kv_vs[kv_scale_off(m, s, il, kvh, pos)] = scale4;
+        uint8_t *dst = (uint8_t *)(s->kv_vq + kv_byte_off(m, s, il, kvh, pos));
+        float inv4 = 1.0f / scale4;
+        for (uint32_t i = 0; i < hd; i += 2) {
+            float v0 = roundf(src[i] * inv4);
+            v0 = v0 > 7.0f ? 7.0f : (v0 < -8.0f ? -8.0f : v0);
+            uint32_t q0 = (uint32_t)((int)v0 + 8), q1 = 8;
+            if (i + 1 < hd) {
+                float v1 = roundf(src[i + 1] * inv4);
+                v1 = v1 > 7.0f ? 7.0f : (v1 < -8.0f ? -8.0f : v1);
+                q1 = (uint32_t)((int)v1 + 8);
+            }
+            dst[i / 2] = (uint8_t)(q0 | (q1 << 4));
+        }
+        return;
+    }
     float scale = amax > 0.0f ? amax / 127.0f : 1.0f;
     s->kv_vs[kv_scale_off(m, s, il, kvh, pos)] = scale;
     int8_t *dst = s->kv_vq + kv_slice_off(m, s, il, kvh, pos);
@@ -474,7 +534,18 @@ static void kv_store_v(bood_session_t *s, uint32_t il, uint32_t kvh, uint32_t po
 static inline const float *kv_load_k(const bood_session_t *s, uint32_t il, uint32_t kvh,
                               uint32_t pos) {
     bood_model_t *m = s->model;
-    if (s->kv_quant != 8) return s->kv_k + kv_slice_off(m, s, il, kvh, pos);
+    if (s->kv_quant == 0) return s->kv_k + kv_slice_off(m, s, il, kvh, pos);
+    if (s->kv_quant == 4) {
+        float scale = s->kv_ks[kv_scale_off(m, s, il, kvh, pos)];
+        const uint8_t *src = (const uint8_t *)(s->kv_kq + kv_byte_off(m, s, il, kvh, pos));
+        uint32_t hd = m->head_dim;
+        for (uint32_t i = 0; i + 1 < hd; i += 2) {
+            s->k_deq[i] = (float)((int)(src[i / 2] & 0x0Fu) - 8) * scale;
+            s->k_deq[i + 1] = (float)((int)(src[i / 2] >> 4) - 8) * scale;
+        }
+        if (hd & 1) s->k_deq[hd - 1] = (float)((int)(src[hd / 2] & 0x0Fu) - 8) * scale;
+        return s->k_deq;
+    }
     float scale = s->kv_ks[kv_scale_off(m, s, il, kvh, pos)];
     const uint8_t *src = (const uint8_t *)(s->kv_kq + kv_slice_off(m, s, il, kvh, pos));
     for (uint32_t i = 0; i < m->head_dim; i++)
@@ -484,12 +555,37 @@ static inline const float *kv_load_k(const bood_session_t *s, uint32_t il, uint3
 static inline const float *kv_load_v(const bood_session_t *s, uint32_t il, uint32_t kvh,
                               uint32_t pos) {
     bood_model_t *m = s->model;
-    if (s->kv_quant != 8) return s->kv_v + kv_slice_off(m, s, il, kvh, pos);
+    if (s->kv_quant == 0) return s->kv_v + kv_slice_off(m, s, il, kvh, pos);
+    if (s->kv_quant == 4) {
+        float scale = s->kv_vs[kv_scale_off(m, s, il, kvh, pos)];
+        const uint8_t *src = (const uint8_t *)(s->kv_vq + kv_byte_off(m, s, il, kvh, pos));
+        uint32_t hd = m->head_dim;
+        for (uint32_t i = 0; i + 1 < hd; i += 2) {
+            s->v_deq[i] = (float)((int)(src[i / 2] & 0x0Fu) - 8) * scale;
+            s->v_deq[i + 1] = (float)((int)(src[i / 2] >> 4) - 8) * scale;
+        }
+        if (hd & 1) s->v_deq[hd - 1] = (float)((int)(src[hd / 2] & 0x0Fu) - 8) * scale;
+        return s->v_deq;
+    }
     float scale = s->kv_vs[kv_scale_off(m, s, il, kvh, pos)];
     const int8_t *src = s->kv_vq + kv_slice_off(m, s, il, kvh, pos);
     for (uint32_t i = 0; i < m->head_dim; i++) s->v_deq[i] = (float)src[i] * scale;
     return s->v_deq;
 }
+
+#if defined(__AVX2__)
+/* Expand 16 packed Q4-KV bytes (32 elems: byte j = elem 2j in the low
+   nibble, elem 2j+1 in the high) into biased bytes 0..15 in element
+   order — the u8 operand dpbusd wants (signed value = byte - 8). */
+static inline __m256i kvq4_expand32(const uint8_t *packed) {
+    __m128i b = _mm_loadu_si128((const __m128i *)packed);
+    __m128i lo = _mm_and_si128(b, _mm_set1_epi8(0x0F));
+    __m128i hi = _mm_and_si128(_mm_srli_epi16(b, 4), _mm_set1_epi8(0x0F));
+    __m128i e0 = _mm_unpacklo_epi8(lo, hi); /* elems 0..15  */
+    __m128i e1 = _mm_unpackhi_epi8(lo, hi); /* elems 16..31 */
+    return _mm256_inserti128_si256(_mm256_castsi128_si256(e0), e1, 1);
+}
+#endif
 
 int bood_eval_token(bood_session_t *s, int32_t token, uint32_t pos,
                     const float **logits_out) {
@@ -573,24 +669,116 @@ int bood_eval_token(bood_session_t *s, int32_t token, uint32_t pos,
                 (size_t)nthreads * s->n_ctx * sizeof(float));
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512VL__) && defined(__AVX512BW__)
             const int kv8_fast = (s->kv_quant == 8);
+            const int kv4_fast = (s->kv_quant == 4);
 #else
             const int kv8_fast = 0;
+            const int kv4_fast = 0;
 #endif
-            #pragma omp parallel if(pos >= 128 && (s->kv_quant != 8 || kv8_fast) && scores_all)
+            #pragma omp parallel if(pos >= 128 && (s->kv_quant == 0 || kv8_fast || kv4_fast) && scores_all)
             {
                 float *scores = scores_all ? scores_all : s->attn_scores;
 #if defined(_OPENMP)
                 if (scores_all) scores += (size_t)omp_get_thread_num() * s->n_ctx;
 #endif
                 int8_t *qint = NULL;
-                if (kv8_fast) qint = (int8_t *)malloc(head_dim);
+                if (kv8_fast || kv4_fast) qint = (int8_t *)malloc(head_dim);
                 #pragma omp for schedule(static)
                 for (uint32_t h = 0; h < m->n_head; h++) {
                     uint32_t kvh = h / group;
                     const float *qh = s->q + h * head_dim;
                     float *oh = s->attn + h * head_dim;
 #if defined(__AVX512F__) && defined(__AVX512VNNI__) && defined(__AVX512VL__) && defined(__AVX512BW__)
-                    if (kv8_fast && qint) {
+                    if (kv4_fast && qint) {
+                        /* Q4 KV decode: query quantized once; K nibbles
+                           expanded to biased bytes in-register and
+                           dotted with dpbusd (correction -8*sum(q));
+                           V nibbles expanded u8->epi32->ps. Half the
+                           KV traffic of Q8. */
+                        float amax = 0.0f;
+                        for (uint32_t i = 0; i < head_dim; i++) {
+                            float a = fabsf(qh[i]);
+                            if (a > amax) amax = a;
+                        }
+                        float qsc = amax > 0.0f ? amax / 127.0f : 1.0f;
+                        float qinv = 1.0f / qsc;
+                        int32_t qsum = 0;
+                        for (uint32_t i = 0; i < head_dim; i++) {
+                            int v = (int)lrintf(qh[i] * qinv);
+                            v = v > 127 ? 127 : (v < -127 ? -127 : v);
+                            qint[i] = (int8_t)v;
+                            qsum += v;
+                        }
+                        const float *kscale = s->kv_ks +
+                            ((size_t)il * m->n_head_kv + kvh) * s->n_ctx;
+                        const uint32_t kstride = (head_dim + 1) / 2;
+                        const uint8_t *kb = (const uint8_t *)(s->kv_kq +
+                            kv_byte_off(m, s, il, kvh, 0));
+                        float mx = -INFINITY;
+                        for (uint32_t t = 0; t <= pos; t++, kb += kstride) {
+                            if (t + 4 <= pos) { /* stream K rows ahead */
+                                __builtin_prefetch(kb + 4 * kstride, 0, 3);
+                                __builtin_prefetch(kb + 4 * kstride + 64, 0, 3);
+                            }
+                            __m256i acc8 = _mm256_setzero_si256();
+                            uint32_t i = 0;
+                            for (; i + 32 <= head_dim; i += 32)
+                                acc8 = _mm256_dpbusd_epi32(acc8,
+                                    kvq4_expand32(kb + i / 2),
+                                    _mm256_loadu_si256((const __m256i *)(qint + i)));
+                            __m128i sv = _mm_add_epi32(
+                                _mm256_castsi256_si128(acc8),
+                                _mm256_extracti128_si256(acc8, 1));
+                            sv = _mm_add_epi32(sv, _mm_srli_si128(sv, 8));
+                            sv = _mm_add_epi32(sv, _mm_srli_si128(sv, 4));
+                            int32_t dotb = _mm_cvtsi128_si32(sv);
+                            for (; i < head_dim; i += 2) {
+                                dotb += (int)(kb[i / 2] & 0x0Fu) * (int)qint[i];
+                                if (i + 1 < head_dim)
+                                    dotb += (int)(kb[i / 2] >> 4) * (int)qint[i + 1];
+                            }
+                            float d = (float)(dotb - 8 * qsum) *
+                                      (qsc * kscale[t]) * scale;
+                            scores[t] = d;
+                            if (d > mx) mx = d;
+                        }
+                        float sum = softmax_exp(scores, mx, pos + 1);
+                        float inv = 1.0f / sum;
+                        const float *vscale = s->kv_vs +
+                            ((size_t)il * m->n_head_kv + kvh) * s->n_ctx;
+                        const uint8_t *vb = (const uint8_t *)(s->kv_vq +
+                            kv_byte_off(m, s, il, kvh, 0));
+                        const __m256 eight = _mm256_set1_ps(8.0f);
+                        for (uint32_t t = 0; t <= pos; t++, vb += kstride) {
+                            float p = scores[t] * inv;
+                            if (p == 0.0f) continue;
+                            if (t + 2 <= pos) /* stream V rows ahead */
+                                __builtin_prefetch(vb + 2 * kstride, 0, 3);
+                            float coeff = p * vscale[t];
+                            __m256 cb = _mm256_set1_ps(coeff);
+                            uint32_t i = 0;
+                            for (; i + 32 <= head_dim; i += 32) {
+                                __m256i e = kvq4_expand32(vb + i / 2);
+                                __m128i elo = _mm256_castsi256_si128(e);
+                                __m128i ehi = _mm256_extracti128_si256(e, 1);
+                                const __m128i parts[4] = {
+                                    elo, _mm_srli_si128(elo, 8),
+                                    ehi, _mm_srli_si128(ehi, 8) };
+                                for (uint32_t c8 = 0; c8 < 4; c8++) {
+                                    float *op = oh + i + c8 * 8;
+                                    __m256 fv = _mm256_sub_ps(
+                                        _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(parts[c8])),
+                                        eight);
+                                    _mm256_storeu_ps(op, _mm256_fmadd_ps(cb, fv,
+                                        _mm256_loadu_ps(op)));
+                                }
+                            }
+                            for (; i < head_dim; i += 2) {
+                                oh[i] += coeff * (float)((int)(vb[i / 2] & 0x0Fu) - 8);
+                                if (i + 1 < head_dim)
+                                    oh[i + 1] += coeff * (float)((int)(vb[i / 2] >> 4) - 8);
+                            }
+                        }
+                    } else if (kv8_fast && qint) {
                         float amax = 0.0f;
                         for (uint32_t i = 0; i < head_dim; i++) {
                             float a = fabsf(qh[i]);
@@ -834,8 +1022,9 @@ static int eval_prompt_impl(bood_session_t *s, const int32_t *tokens,
                    instead of once per query, and (head x token-block)
                    work items spread over threads. Remainder tokens
                    (<4) use the plain per-token loop in the same
-                   item space. Q8-KV mode stays serial: kv_load_k/v
-                   share the session dequant scratch buffers. */
+                   item space. Quantized-KV modes (Q8/Q4) stay
+                   serial: kv_load_k/v share the session dequant
+                   scratch buffers. */
                 uint32_t nblk = T / 4;
                 uint32_t ntail = T - nblk * 4;
                 uint32_t nwork = (nblk + ntail) * m->n_head;
@@ -848,7 +1037,7 @@ static int eval_prompt_impl(bood_session_t *s, const int32_t *tokens,
                 if (!scores_all) { /* OOM: s->attn_scores serial path */
                     nwork = 0; nblk = 0; ntail = T;
                 }
-                #pragma omp parallel if(nwork >= 16 && s->kv_quant != 8 && scores_all)
+                #pragma omp parallel if(nwork >= 16 && s->kv_quant == 0 && scores_all)
                 {
                     float *scores4 = scores_all;
 #if defined(_OPENMP)

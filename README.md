@@ -13,32 +13,31 @@ front-end via FFI, and a concrete CUDA/Vulkan backend design.
 > exposes a boring, stable C ABI that Blood (or anything else) calls.
 > See [`blood/README.md`](blood/README.md) for the integration status.
 
-## TL;DR performance (this sandbox: 2× Xeon vCPU @ 2.6 GHz, 1.9 GB RAM)
+## TL;DR performance (this sandbox: 2× Xeon vCPU @ 2.6 GHz; host drifts ±15–20% between runs)
 
-Qwen2.5-0.5B-Instruct **Q4_0** GGUF, greedy decode, 2 threads:
+Synthetic Qwen3-shaped **Q4_0** fixture (`--d 2560 --ff 9728 --nh 32
+--hd 128 --nkv 8`, layer-truncated for the sandbox), greedy, 2 threads,
+vs llama.cpp `7f5d680` measured on the same box:
 
-| Engine | Decode | Prefill (prompt) | Notes |
+| Metric | Bood | llama.cpp | Notes |
 |---|---|---|---|
-| **Bood (native, AVX2)** | **23.1 tok/s** | ~23 tok/s | token-by-token prefill (v1) |
-| Bood portable (scalar) | 8.7 tok/s | ~8 tok/s | same code, no `-march=native` |
-| Bood native, 1 thread | 13.4 tok/s | ~13 tok/s | |
-| llama.cpp (same box) | 34–36 tok/s | 263 tok/s (pp128) | AVX-512-VNNI + batched prefill |
+| pp768 (prefill) | ~235–253 tok/s | 282.75 tok/s | ~85–90% of llama.cpp |
+| tg128 (decode, short ctx) | ~60–64 tok/s | 62.18 tok/s | parity within noise |
+| decode @ ~4k ctx, F32 KV | ~29 tok/s | — | KV-traffic bound |
+| decode @ ~4k ctx, `BOOD_KV_Q8=1` | ~38–47 tok/s | — | integer KV decode path |
 
-Bood decode is at **~65% of llama.cpp** in v1. Prefill has since been
-batched (roadmap item #1, done): on a synthetic Qwen2.5-0.5B-shaped
-Q4_0 model (24 layers, d=896, ff=4864, vocab 320) built with
-`tools/make_tiny_gguf.py`'s generator, a 256-token greedy prompt went
-from **~30 tok/s token-by-token to ~60 tok/s batched (~1.9×,
-interleaved A/B on this box)**, with decode unchanged within noise
-(~29 tok/s both ways — decode is memory-bandwidth bound, so the
-AVX-512-VNNI kernels added alongside buy little there). Batched
-prefill results are **bit-identical** to the old token-by-token path
-for Q4_0/Q8_0 (exact integer dots; only the last prompt token pays
-the output projection). The remaining prefill gap to llama.cpp's
-pp128 is compute-side: per-block horizontal reductions and scales
-dominate once weights are streamed once per chunk, so token-vectorized
-matmat kernels are the next step. The honest claim is *correct, fast,
-and structured for speed*, not "beats llama.cpp".
+How we got there: batched prefill in 32-token chunks (weights streamed
+once per chunk), an AVX-512-VNNI lane-per-row GEMM over a load-time
+packed layout for Q4_0/Q8_0, grouped-repack matvecs with next-batch
+prefetch for decode, 4-query-blocked parallel prefill attention,
+parallel-over-heads decode attention, and optional quantized KV
+caches (Q8/Q4) whose decode dots run in integer arithmetic
+(`dpbusd` against biased K). Batched prefill is **bit-identical** to
+the token-by-token path where the kernels share accumulation order,
+and within int8-activation tolerance elsewhere (see Correctness).
+The honest claim is *correct, fast, and structured for speed* — at
+parity with llama.cpp on decode, ~10–15% behind on prefill here —
+not "beats llama.cpp". Full gate history: `docs/comparison-roadmap.md`.
 
 **Profiling lesson (worth more than the speedup):** our first version
 ran at 6 tok/s. The bottleneck was not the matvec at all — it was
@@ -75,20 +74,34 @@ curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 
 - **GGUF loader** (v2/v3): metadata, tensor directory, `mmap` zero-copy
   weights; types **F32, F16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K,
-  Q4_K, Q5_K, Q6_K** (mixed-type files such as Q4_K_M work per-tensor).
+  Q4_K, Q5_K, Q6_K**, plus IQ quants **IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS,
+  IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS** via scalar dequantize
+  (mixed-type files such as Q4_K_M work per-tensor).
 - **Architecture**: llama-arch family — Llama 2/3, Qwen2, Qwen3
-  (incl. Qwen2 biases and Qwen3 q/k-norms), GQA, tied or separate
-  output embeddings, RMSNorm, SwiGLU, RoPE (per-arch auto-selected:
-  interleaved for llama GGUFs, NEOX/rotate-half for Qwen GGUFs —
-  verified empirically; `--rope` overrides).
+  (incl. Qwen2 biases, Qwen3 q/k-norms, decoupled head_dim), GQA,
+  dense SwiGLU and MoE (top-k softmax routing, shared expert),
+  tied or separate output embeddings, RMSNorm, RoPE (per-arch
+  auto-selected: interleaved for llama GGUFs, NEOX/rotate-half for
+  Qwen GGUFs — verified empirically; `--rope` overrides).
 - **Kernels**: integer matvec against once-quantized activations;
   AVX2 intrinsics (incl. F16C scales), AVX-512-VNNI (`vpdpbusd`) dots
   for Q8_0/Q4_0 where available (exact integer correction via per-block
   activation sums), scalar fallback; OpenMP row-parallel; no allocation
   in the decode loop; preallocated KV cache. **Batched prefill**
   (`bood_eval_prompt`): matmats over 32-token chunks stream each weight
-  block once per chunk for Q4_0/Q8_0, with precomputed RoPE
-  frequencies and per-position cos/sin tables shared across layers.
+  block once per chunk, with precomputed RoPE frequencies and
+  per-position cos/sin tables shared across layers. Prefill matmats
+  for eligible Q4_0/Q8_0 tensors use a load-time packed layout
+  (`packed_g`) and a lane-per-row AVX-512 GEMM; decode uses grouped
+  repacked matvecs with next-batch prefetch.
+- **KV-cache quantization** (opt-in env, session-level): F32 default;
+  `BOOD_KV_Q8=1` symmetric int8 KV; `BOOD_KV_Q4=1` nibble-packed 4-bit
+  KV (half the Q8 memory, lossier; better for very long contexts).
+  On AVX-512-VNNI builds decode attention over quantized KV runs an
+  integer fast path (query quantized once, `dpbusd` QK, vectorized
+  int8/nibble V accumulate, parallel over heads); other builds use a
+  dequantizing fallback. Q8 decode @4k ≈ 1.5× F32 on the fixture;
+  Q4 ≈ Q8 on decode but halves KV memory.
 - **Tokenizer**: GGUF GPT-2 BPE (hash-table merge ranks), special-token
   recognition, byte-level decode; `tokens` subcommand for debugging.
 - **Sampler**: greedy / temperature / top-k / top-p / repeat-penalty
@@ -97,34 +110,50 @@ curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
   `POST /v1/chat/completions` (ChatML, full message history),
   OpenAI-shaped JSON + **SSE streaming** (`stream:true` → per-token
   `chat.completion.chunk`/`text_completion.chunk` events ending with
-  `[DONE]`; client disconnect aborts generation).
+  `[DONE]`; client disconnect aborts generation). **Continuous
+  batching**: a poll-driven scheduler advances concurrent requests
+  one token per round over a small session pool; prefill is chunked
+  into 32-token slices interleaved with peers' decode, and a
+  per-slot **prompt-prefix cache** reuses resident KV when a new
+  request shares a prefix with a slot's previous prompt.
+- **Speculation** (`--spec N`, greedy only): n-gram lookup drafts
+  from prompt+history are verified with one batched eval per round.
+  Honest status: on synthetic fixtures it does not beat plain decode
+  (verify rounds are weight-traffic bound); needs a real-model,
+  repetitive-corpus measurement before tuning further.
 - **Blood-ready ABI**: `bood_open / bood_generate / bood_model_info /
   bood_close` in `libbood.so` (see `src/bood.h`), tested via ctypes.
 
-## Limitations (v1, honest list)
+## Limitations (honest list)
 
-- **K-quant kernels are v1**: Q4_K has a full integer-dot kernel
-  (AVX2/VNNI, decode ≈ Q4_0 on same-size synthetic models); Q5_K/Q6_K
-  extract values (SIMD extraction) then use AVX2 dots (~70–80% of
-  Q4_0 speed synthetic); Q2_K/Q3_K use the scalar dequantizing
-  matvec. Q4_1/Q5_0/Q5_1 have integer kernels too. IQ-quants are not
-  supported (loader errors clearly).
-- **Prefill is batched for Q8_0/Q4_0/Q4_1/Q5_0/Q5_1/Q4_K/Q5_K/Q6_K**
-  (32-token matmat chunks, ~1.9× measured on Q4_0); F32/F16/Q2_K/Q3_K
-  fall back to per-token matvecs inside `bood_matmat`. Still well
-  short of llama.cpp's pp128 — token-vectorized matmat kernels are
-  future work.
-- **Server uses continuous batching**: a poll-driven scheduler
-  accepts requests concurrently and advances each in-flight request
-  one token per round (small session pool, 1–4 sessions capped at
-  ~1 GiB total KV). Prefill is chunked into 32-token slices
-  interleaved with other clients' decode steps, so a long prompt
-  stalls peers by at most one slice. Streaming and multi-turn chat
-  work, but there is no per-session KV reuse — each request
-  re-evaluates its prompt (clients resend history, so this is just
-  a speed cost on long histories), and evaluations run sequentially
-  on the shared thread pool, so aggregate throughput is unchanged:
-  the win is latency/fairness under concurrent clients.
+- **Kernel coverage varies by type**: Q4_K has a full integer-dot
+  kernel (AVX2/VNNI, decode ≈ Q4_0 on same-size synthetic models);
+  Q5_K/Q6_K extract values (SIMD extraction) then use AVX2 dots
+  (~70–80% of Q4_0 speed synthetic); Q2_K/Q3_K and all nine IQ
+  quants use the scalar dequantizing matvec (correct, but several×
+  slower — IQ is a correctness fallback, not a speed path).
+  Q4_1/Q5_0/Q5_1 have integer kernels.
+- **Prefill**: 32-token matmat chunks for
+  Q8_0/Q4_0/Q4_1/Q5_0/Q5_1/Q4_K/Q5_K/Q6_K; F32/F16/Q2_K/Q3_K fall
+  back to per-token matvecs inside `bood_matmat`. The packed-GEMM
+  fast path covers only 2D Q4_0/Q8_0 tensors (ncol % 32 == 0,
+  nrow % 16 == 0) on AVX-512F+VNNI builds, and the packed layout
+  costs ~1 extra byte/param at load for eligible tensors — fine on
+  the fixture, multiple GB on a true 4B model. Prefill is at
+  ~85–90% of llama.cpp's pp768 on this sandbox.
+- **Quantized KV is opt-in** (F32 remains default): prefill
+  attention over Q8/Q4 KV stays serial (shared dequant scratch),
+  and Q4's scalar unpack makes prefill notably slower — Q4 is a
+  memory/context play, not a speed one. Quality: Q4 KV costs
+  ~1–2% cosine on the tiny reference vs ~0.02% for Q8.
+- **MoE prefill** routes per-token expert matvecs (no grouped
+  expert GEMM yet); 3D expert stacks skip the packed-GEMM path.
+- **Server continuous batching is token-interleaved, not a fused
+  multi-request graph**: evaluations run sequentially on the shared
+  thread pool, so aggregate throughput is unchanged — the win is
+  latency/fairness under concurrent clients. The prompt-prefix
+  cache reuses a slot's resident KV for matching prefixes, but a
+  non-matching prompt still evaluates in full.
 - **Pre-tokenizer matches the Qwen2/GPT-4 regex** (all alternatives;
   `BOOD_DEBUG_PRETOK=1` prints the splits). `\p{L}`/`\p{N}` membership
   uses generated Unicode 14 range tables, and `tools/test_pretok.py`
@@ -159,20 +188,24 @@ Measured: F32 max|diff| **7.5e-07** (cosine 1.0); Q8_0/Q4_0 cosine
 `make test` also covers Q2_K..Q6_K tiny models (256-aligned dims);
 K matmat output is bit-identical to K matvec, and the Python K
 dequantizers match gguf-py's exactly.
-The batched-prefill path is covered by the same tests at prompt
-lengths 1/31/32/33/64/100 (chunk boundaries), both RoPE modes, the
-portable (scalar) and AVX2-only builds, and ASan/UBSan runs; on the
-synthetic 0.5B-shaped Q4_0 model its 256-token prompt logits and 32
-greedy generated tokens are bit-identical to the previous
-token-by-token engine.
+`make test` also runs 16- and 40-token prompts in F32/Q8_0/Q4_0 —
+long enough to exercise the ≥8-token packed-GEMM path and the
+4-query-blocked attention that the 5-token default misses (this
+coverage gap hid two real GEMM bugs historically) — and the same
+40-token case under `BOOD_KV_Q8=1` / `BOOD_KV_Q4=1`. The portable
+(scalar) and AVX2-only builds and ASan/UBSan runs are covered
+separately; 1-thread vs 2-thread logits are bitwise identical
+(no races in the parallel attention paths).
 Real-model smoke test: Qwen2.5-0.5B Q4_0 greedy/chat/sampled outputs
 are coherent (see TL;DR commands).
 
 ## Roadmap (in impact order)
 
-1. ~~**Batched prefill matmat**~~ — **done**: 32-token chunks,
-   Q4_0/Q8_0 block reuse, ~1.9× measured prefill (see TL;DR).
-   Token-vectorized matmat kernels remain to close on llama.cpp pp128.
+1. ~~**Batched prefill matmat**~~ — **done**: 32-token chunks plus
+   a load-time packed layout and lane-per-row AVX-512 GEMM for
+   Q4_0/Q8_0 (see TL;DR; ~85–90% of llama.cpp pp768 on this box).
+   A nibble-packed GEMM layout was analyzed and deferred: unpack
+   shuffles would saturate the shuffle port at current tile sizes.
 2. ~~**AVX-512-VNNI dot products**~~ — **done** (`vpdpbusd` for
    Q8_0/Q4_0, exact-integer correction; decode gain small on this
    bandwidth-bound box, prefill gain part of the 1.9×).
@@ -187,10 +220,15 @@ are coherent (see TL;DR commands).
    spin-waiting is what we want. Revisit only at many-thread counts.)
 5. **GPU backends**: CUDA first (design + reference kernels in
    [`gpu/`](gpu/README.md)), then Vulkan; `--gpu-layers` hybrid split.
-6. **Blood front-end** completion (CLI/server in Blood over the C ABI),
-   then server continuous batching (streaming + multi-turn chat
-   already done), KV-cache quantization,
-   speculative decoding.
+6. ~~**Server continuous batching, KV-cache quantization,
+   speculative decoding**~~ — **v1s done**: token-interleaved
+   continuous batching + prompt-prefix cache + chunked prefill in
+   the server; Q8/Q4 KV modes with integer decode dots; greedy
+   n-gram lookup speculation. Remaining in this area: a true
+   batched multi-request graph, grouped MoE prefill GEMM, and
+   real-model tuning of speculation (fixture-verdict: negative).
+   **Blood front-end** completion (CLI/server in Blood over the
+   C ABI) is still open.
 
 ## Layout
 

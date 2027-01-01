@@ -82,7 +82,9 @@ static bool parse_opts(int argc, char **argv, int start, opts_t *o, const char *
     { const char *se = getenv("BOOD_SPEC"); o->spec_draft = se ? atoi(se) : 0; }
     for (int i = start + 1; i < argc; i++) {
         const char *a = argv[i];
-        #define ARG_VAL() (i + 1 < argc ? argv[++i] : NULL)
+        /* Missing value -> "" (atoi/atof/strtoull-safe, no NULL deref);
+           downstream empty-model/prompt checks reject it where needed. */
+        #define ARG_VAL() (i + 1 < argc ? argv[++i] : (char *)"")
         if (!strcmp(a, "-m") || !strcmp(a, "--model")) { o->model = ARG_VAL(); }
         else if (!strcmp(a, "-p") || !strcmp(a, "--prompt")) { o->prompt = ARG_VAL(); }
         else if (!strcmp(a, "--prompt-tokens")) { o->prompt_tokens = ARG_VAL(); }
