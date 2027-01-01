@@ -16,13 +16,83 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__AVX2__) || defined(__F16C__) || defined(__AVX512VNNI__)
+#include <immintrin.h>
+#endif
 #if defined(_OPENMP)
 #include <omp.h>
 #endif
 
+#if defined(__AVX2__) && defined(__FMA__)
+static inline float hsum256_ps(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 s = _mm_add_ps(lo, hi);
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+    return _mm_cvtss_f32(s);
+}
+#endif
+
+/* a·b over n elements. The scalar form is a serial FP-add chain
+   (no reassociation without -ffast-math); the AVX2+FMA form keeps
+   two vector accumulators and sums once. Summation order changes,
+   values agree to float rounding. */
+static inline float dot_f32(const float *a, const float *b, uint32_t n) {
+#if defined(__AVX2__) && defined(__FMA__)
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    uint32_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i),
+                               _mm256_loadu_ps(b + i), acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 8),
+                               _mm256_loadu_ps(b + i + 8), acc1);
+    }
+    if (i + 8 <= n) {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i),
+                               _mm256_loadu_ps(b + i), acc0);
+        i += 8;
+    }
+    float s = hsum256_ps(_mm256_add_ps(acc0, acc1));
+    for (; i < n; i++) s += a[i] * b[i];
+    return s;
+#else
+    float s = 0.0f;
+    for (uint32_t i = 0; i < n; i++) s += a[i] * b[i];
+    return s;
+#endif
+}
+
+/* oh[0..n) += p * vt[0..n) (attention weighted-V accumulation). */
+static inline void axpy_f32(float *oh, float p, const float *vt, uint32_t n) {
+#if defined(__AVX2__) && defined(__FMA__)
+    __m256 pv = _mm256_set1_ps(p);
+    uint32_t i = 0;
+    for (; i + 8 <= n; i += 8)
+        _mm256_storeu_ps(oh + i,
+            _mm256_fmadd_ps(pv, _mm256_loadu_ps(vt + i),
+                            _mm256_loadu_ps(oh + i)));
+    for (; i < n; i++) oh[i] += p * vt[i];
+#else
+    for (uint32_t i = 0; i < n; i++) oh[i] += p * vt[i];
+#endif
+}
+
 static void rmsnorm(const float *x, const float *w, float *out, uint32_t n, float eps) {
     float ss = 0.0f;
+#if defined(__AVX2__) && defined(__FMA__)
+    __m256 acc = _mm256_setzero_ps();
+    uint32_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 v = _mm256_loadu_ps(x + i);
+        acc = _mm256_fmadd_ps(v, v, acc);
+    }
+    ss = hsum256_ps(acc);
+    for (; i < n; i++) ss += x[i] * x[i];
+#else
     for (uint32_t i = 0; i < n; i++) ss += x[i] * x[i];
+#endif
     float scale = 1.0f / sqrtf(ss / (float)n + eps);
     for (uint32_t i = 0; i < n; i++) out[i] = x[i] * scale * w[i];
 }
@@ -219,9 +289,7 @@ int bood_eval_token(bood_session_t *s, int32_t token, uint32_t pos,
             float mx = -INFINITY;
             for (uint32_t t = 0; t <= pos; t++) {
                 const float *kt = K + (size_t)t * kv_dim + kvh * head_dim;
-                float d = 0.0f;
-                for (uint32_t d_i = 0; d_i < head_dim; d_i++) d += qh[d_i] * kt[d_i];
-                d *= scale;
+                float d = dot_f32(qh, kt, head_dim) * scale;
                 scores[t] = d;
                 if (d > mx) mx = d;
             }
@@ -236,7 +304,7 @@ int bood_eval_token(bood_session_t *s, int32_t token, uint32_t pos,
                 float p = scores[t] * inv;
                 if (p == 0.0f) continue;
                 const float *vt = V + (size_t)t * kv_dim + kvh * head_dim;
-                for (uint32_t d_i = 0; d_i < head_dim; d_i++) oh[d_i] += p * vt[d_i];
+                axpy_f32(oh, p, vt, head_dim);
             }
         }
 
@@ -359,9 +427,7 @@ int bood_eval_prompt(bood_session_t *s, const int32_t *tokens,
                     float mx = -INFINITY;
                     for (uint32_t tt = 0; tt <= pos; tt++) {
                         const float *kt = K + (size_t)tt * kv_dim + kvh * head_dim;
-                        float d = 0.0f;
-                        for (uint32_t d_i = 0; d_i < head_dim; d_i++) d += qh[d_i] * kt[d_i];
-                        d *= scale;
+                        float d = dot_f32(qh, kt, head_dim) * scale;
                         scores[tt] = d;
                         if (d > mx) mx = d;
                     }
@@ -376,7 +442,7 @@ int bood_eval_prompt(bood_session_t *s, const int32_t *tokens,
                         float p = scores[tt] * inv;
                         if (p == 0.0f) continue;
                         const float *vt = V + (size_t)tt * kv_dim + kvh * head_dim;
-                        for (uint32_t d_i = 0; d_i < head_dim; d_i++) oh[d_i] += p * vt[d_i];
+                        axpy_f32(oh, p, vt, head_dim);
                     }
                 }
             }
