@@ -213,10 +213,9 @@ static char *generate_text(bood_session_t *sess, bood_model_t *m,
     memcpy(history, ptoks, nptoks * sizeof(int32_t));
     uint32_t hist_n = nptoks;
     const float *logits = NULL;
-    for (uint32_t i = 0; i < nptoks; i++) {
-        if (bood_eval_token(sess, ptoks[i], i, &logits) != 0) {
-            free(ptoks); free(history); return NULL;
-        }
+    if (nptoks > 0 &&
+        bood_eval_prompt(sess, ptoks, nptoks, 0, &logits) != 0) {
+        free(ptoks); free(history); return NULL;
     }
     char *out = NULL; uint32_t out_len = 0, out_cap = 0;
     int32_t done = 0;

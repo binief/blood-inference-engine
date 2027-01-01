@@ -126,6 +126,13 @@ int bood_kv_str(const bood_model_t *m, const char *key,
 /* ---- quantized kernels (quant.c) -------------------------------------- */
 /* y[nrow] = W * x[ncol];  W dims[0]=ncol (contiguous), dims[1]=nrow. */
 void bood_matvec(const bood_tensor_t *w, const float *x, float *y);
+/* Batched prefill matmat: x is [ntok][ncol], y is [ntok][nrow], i.e.
+   y[t] = W * x[t] for every t. Q8_0/Q4_0 stream each weight block once
+   per chunk of up to BOOD_PREFILL_CHUNK tokens (activations are
+   quantized for the whole chunk first), instead of once per token. */
+#define BOOD_PREFILL_CHUNK 32
+void bood_matmat(const bood_tensor_t *w, const float *x, float *y,
+                 uint32_t ntok);
 /* Dequantize one row (used for embeddings). */
 void bood_dequant_row(const bood_tensor_t *w, uint64_t row,
                       float *out, uint64_t ncol);
@@ -166,6 +173,16 @@ typedef struct bood_session {
     uint8_t *qx;      /* quantized activation scratch */
     float   *qx_scale;
     uint32_t qx_cap;  /* capacity in blocks of 32 */
+    /* batched-prefill scratch: [batch_cap][...] rows, allocated once */
+    float *bx, *bx_norm, *bq, *bk, *bv, *battn;
+    float *bff_gate, *bff_up, *bff_mid;
+    uint32_t batch_cap; /* == BOOD_PREFILL_CHUNK */
+    /* RoPE: inv_freq[i] = base^(-2i/rope_dim), precomputed once (was a
+       powf per pair per token per layer); cos/sin tables are filled per
+       evaluated position (decode) or per chunk (prefill) and reused
+       across every head and layer at that position. */
+    float *rope_inv_freq; /* [rope_dim/2] */
+    float *rope_cos, *rope_sin; /* [batch_cap][rope_dim/2] */
 } bood_session_t;
 
 bood_session_t *bood_session_new(bood_model_t *m, uint32_t n_ctx,
@@ -176,6 +193,14 @@ void bood_session_free(bood_session_t *s);
    scratch, valid until next eval) holds vocab_size logits. */
 int bood_eval_token(bood_session_t *s, int32_t token, uint32_t pos,
                     const float **logits_out);
+/* Evaluate a token sequence starting at pos0 (batched prefill: the
+   transformer matmats are computed for up to BOOD_PREFILL_CHUNK tokens
+   at a time, streaming each weight once per chunk; attention stays
+   causal). *logits_out holds the logits of the LAST token only.
+   Returns -1 without touching the KV cache if the range is invalid. */
+int bood_eval_prompt(bood_session_t *s, const int32_t *tokens,
+                     uint32_t n_tokens, uint32_t pos0,
+                     const float **logits_out);
 
 /* ---- sampler ------------------------------------------------------------ */
 typedef struct {
