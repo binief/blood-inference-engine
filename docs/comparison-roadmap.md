@@ -394,6 +394,20 @@ Open perf gates vs llama.cpp baseline: pp768 (282.75) and tg128
 (62.18) within ~10–20% on this noisy box; Phase-3 long-ctx decode
 ratio is the largest remaining gap.
 
+2027-01-01 (follow-up): integer Q8-KV decode path implemented
+(biased-u8 K storage, dpbusd QK against per-head int8 query,
+vectorized int8 V accumulate, parallel over heads; dequant fallback
+elsewhere). Decode@4k with BOOD_KV_Q8=1: ~38–41 tok/s vs ~25–29 F32
+(~1.5×); @4k/@256 ratio ~73% vs the 85% Phase-3 gate — improved from
+46% (F32), still not met. Speculation re-measured: loses to plain
+decode on this fixture even at 55–69% acceptance (verify rounds are
+weight-traffic bound; padding verify batches to the GEMM path makes
+it worse because expanded weights cost 2× traffic) — gate not met,
+needs a real-model/repetitive-corpus measurement. Nibble-packed GEMM
+layout analyzed but not implemented: unpack shuffles (~8 ops/chunk)
+would saturate the shuffle port at our tile sizes, erasing the
+traffic saving; expanded-layout DRAM traffic is overlapped, not bound.
+
 ## Appendix A — Verified vs hypothesis ledger
 
 | Claim | Grade | Basis |
