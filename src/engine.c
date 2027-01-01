@@ -89,15 +89,19 @@ bood_session_t *bood_session_new(bood_model_t *m, uint32_t n_ctx,
     s->model = m; s->n_ctx = n_ctx; s->n_threads = n_threads; s->rope_mode = rope_mode;
 
     uint32_t kv_dim = m->n_head_kv * m->head_dim;
+    /* q_dim may differ from n_embd (decoupled head_dim, e.g. Qwen3):
+       q/attn buffers and their strides must use q_dim, not n_embd. */
+    uint32_t q_dim = m->n_head * m->head_dim;
+    uint32_t q_buf = q_dim > m->n_embd ? q_dim : m->n_embd; /* q reused for n_embd-wide outputs too */
     size_t kv_size = (size_t)m->n_layer * n_ctx * kv_dim;
     s->kv_k = (float *)calloc(kv_size, sizeof(float));
     s->kv_v = (float *)calloc(kv_size, sizeof(float));
     s->x = (float *)malloc(m->n_embd * sizeof(float));
     s->x_norm = (float *)malloc(m->n_embd * sizeof(float));
-    s->q = (float *)malloc(m->n_embd * sizeof(float));
+    s->q = (float *)malloc((size_t)q_buf * sizeof(float));
     s->k = (float *)malloc(kv_dim * sizeof(float));
     s->v = (float *)malloc(kv_dim * sizeof(float));
-    s->attn = (float *)malloc(m->n_embd * sizeof(float));
+    s->attn = (float *)malloc((size_t)q_dim * sizeof(float));
     s->attn_scores = (float *)malloc(n_ctx * sizeof(float));
     s->ff_gate = (float *)malloc(m->n_ff * sizeof(float));
     s->ff_up = (float *)malloc(m->n_ff * sizeof(float));
@@ -109,10 +113,10 @@ bood_session_t *bood_session_new(bood_model_t *m, uint32_t n_ctx,
     uint32_t bc = s->batch_cap, half = m->rope_dim / 2;
     s->bx = (float *)malloc((size_t)bc * m->n_embd * sizeof(float));
     s->bx_norm = (float *)malloc((size_t)bc * m->n_embd * sizeof(float));
-    s->bq = (float *)malloc((size_t)bc * m->n_embd * sizeof(float));
+    s->bq = (float *)malloc((size_t)bc * q_buf * sizeof(float));
     s->bk = (float *)malloc((size_t)bc * kv_dim * sizeof(float));
     s->bv = (float *)malloc((size_t)bc * kv_dim * sizeof(float));
-    s->battn = (float *)malloc((size_t)bc * m->n_embd * sizeof(float));
+    s->battn = (float *)malloc((size_t)bc * q_dim * sizeof(float));
     s->bff_gate = (float *)malloc((size_t)bc * m->n_ff * sizeof(float));
     s->bff_up = (float *)malloc((size_t)bc * m->n_ff * sizeof(float));
     s->bff_mid = (float *)malloc((size_t)bc * m->n_ff * sizeof(float));
@@ -158,6 +162,7 @@ int bood_eval_token(bood_session_t *s, int32_t token, uint32_t pos,
     if (token < 0 || (uint32_t)token >= m->vocab_size) return -1;
 
     uint32_t n_embd = m->n_embd;
+    uint32_t q_dim = m->n_head * m->head_dim;
     uint32_t kv_dim = m->n_head_kv * m->head_dim;
     uint32_t head_dim = m->head_dim;
     uint32_t group = m->n_head / m->n_head_kv; /* queries per KV head */
@@ -176,7 +181,7 @@ int bood_eval_token(bood_session_t *s, int32_t token, uint32_t pos,
         bood_matvec(L->attn_q, s->x_norm, s->q);
         bood_matvec(L->attn_k, s->x_norm, s->k);
         bood_matvec(L->attn_v, s->x_norm, s->v);
-        add_bias(s->q, L->q_bias, n_embd);
+        add_bias(s->q, L->q_bias, q_dim);
         add_bias(s->k, L->k_bias, kv_dim);
         add_bias(s->v, L->v_bias, kv_dim);
 
@@ -205,7 +210,7 @@ int bood_eval_token(bood_session_t *s, int32_t token, uint32_t pos,
         memcpy(K + (size_t)pos * kv_dim, s->k, kv_dim * sizeof(float));
         memcpy(V + (size_t)pos * kv_dim, s->v, kv_dim * sizeof(float));
 
-        memset(s->attn, 0, n_embd * sizeof(float));
+        memset(s->attn, 0, (size_t)q_dim * sizeof(float));
         float scale = 1.0f / sqrtf((float)head_dim);
         for (uint32_t h = 0; h < m->n_head; h++) {
             uint32_t kvh = h / group;
@@ -275,6 +280,7 @@ int bood_eval_prompt(bood_session_t *s, const int32_t *tokens,
         if (tokens[i] < 0 || (uint32_t)tokens[i] >= m->vocab_size) return -1;
 
     uint32_t n_embd = m->n_embd;
+    uint32_t q_dim = m->n_head * m->head_dim;
     uint32_t kv_dim = m->n_head_kv * m->head_dim;
     uint32_t head_dim = m->head_dim;
     uint32_t group = m->n_head / m->n_head_kv;
@@ -309,14 +315,14 @@ int bood_eval_prompt(bood_session_t *s, const int32_t *tokens,
             bood_matmat(L->attn_k, s->bx_norm, s->bk, T);
             bood_matmat(L->attn_v, s->bx_norm, s->bv, T);
             for (uint32_t t = 0; t < T; t++) {
-                add_bias(s->bq + (size_t)t * n_embd, L->q_bias, n_embd);
+                add_bias(s->bq + (size_t)t * q_dim, L->q_bias, q_dim);
                 add_bias(s->bk + (size_t)t * kv_dim, L->k_bias, kv_dim);
                 add_bias(s->bv + (size_t)t * kv_dim, L->v_bias, kv_dim);
                 if (L->attn_q_norm) {
                     const float *w = (const float *)L->attn_q_norm->data;
                     for (uint32_t h = 0; h < m->n_head; h++)
-                        rmsnorm_head(s->bq + (size_t)t * n_embd + h * head_dim, w,
-                                     s->bq + (size_t)t * n_embd + h * head_dim,
+                        rmsnorm_head(s->bq + (size_t)t * q_dim + h * head_dim, w,
+                                     s->bq + (size_t)t * q_dim + h * head_dim,
                                      head_dim, m->rms_eps);
                 }
                 if (L->attn_k_norm) {
@@ -330,7 +336,7 @@ int bood_eval_prompt(bood_session_t *s, const int32_t *tokens,
                     const float *ct = s->rope_cos + (size_t)t * half;
                     const float *st = s->rope_sin + (size_t)t * half;
                     for (uint32_t h = 0; h < m->n_head; h++)
-                        rope_apply_cached(s->bq + (size_t)t * n_embd + h * head_dim,
+                        rope_apply_cached(s->bq + (size_t)t * q_dim + h * head_dim,
                                           ct, st, m->rope_dim, s->rope_mode);
                     for (uint32_t h = 0; h < m->n_head_kv; h++)
                         rope_apply_cached(s->bk + (size_t)t * kv_dim + h * head_dim,
@@ -342,13 +348,13 @@ int bood_eval_prompt(bood_session_t *s, const int32_t *tokens,
                        s->bv + (size_t)t * kv_dim, kv_dim * sizeof(float));
             }
 
-            memset(s->battn, 0, (size_t)T * n_embd * sizeof(float));
+            memset(s->battn, 0, (size_t)T * q_dim * sizeof(float));
             float scale = 1.0f / sqrtf((float)head_dim);
             for (uint32_t t = 0; t < T; t++) {
                 uint32_t pos = base + t;
                 for (uint32_t h = 0; h < m->n_head; h++) {
                     uint32_t kvh = h / group;
-                    const float *qh = s->bq + (size_t)t * n_embd + h * head_dim;
+                    const float *qh = s->bq + (size_t)t * q_dim + h * head_dim;
                     float *scores = s->attn_scores;
                     float mx = -INFINITY;
                     for (uint32_t tt = 0; tt <= pos; tt++) {
@@ -365,7 +371,7 @@ int bood_eval_prompt(bood_session_t *s, const int32_t *tokens,
                         sum += scores[tt];
                     }
                     float inv = 1.0f / sum;
-                    float *oh = s->battn + (size_t)t * n_embd + h * head_dim;
+                    float *oh = s->battn + (size_t)t * q_dim + h * head_dim;
                     for (uint32_t tt = 0; tt <= pos; tt++) {
                         float p = scores[tt] * inv;
                         if (p == 0.0f) continue;

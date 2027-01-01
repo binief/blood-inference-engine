@@ -47,7 +47,7 @@ def forward(g, tokens, rope_mode="neox"):
     arch = kv["general.architecture"]
     nl, d = kv[f"{arch}.block_count"], kv[f"{arch}.embedding_length"]
     nh, nkv = kv[f"{arch}.attention.head_count"], kv[f"{arch}.attention.head_count_kv"]
-    hd = d // nh
+    hd = kv.get(f"{arch}.attention.key_length", d // nh)  # decoupled head_dim
     eps = kv[f"{arch}.attention.layer_norm_rms_epsilon"]
     base = kv[f"{arch}.rope.freq_base"]
     rope_dim = kv.get(f"{arch}.rope.dimension_count", hd)
@@ -97,7 +97,7 @@ def forward(g, tokens, rope_mode="neox"):
                 k[hh * hd:(hh + 1) * hd] = rope(k[hh * hd:(hh + 1) * hd], pos, rope_dim, base, rope_mode, hd)
             k_cache[li].append(k)
             v_cache[li].append(v)
-            attn = np.zeros(d)
+            attn = np.zeros(nh * hd)  # q_dim may differ from d (Qwen3)
             K = np.stack(k_cache[li])   # (T, kv_dim)
             V = np.stack(v_cache[li])
             for hh in range(nh):

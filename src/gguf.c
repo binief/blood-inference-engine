@@ -256,9 +256,22 @@ int bood_model_load(const char *path, bood_model_t **out,
     hparam_u32(m, "attention.head_count_kv", &m->n_head_kv);
     m->n_ctx = 4096;
     hparam_u32(m, "context_length", &m->n_ctx);
-    if (m->n_head == 0 || m->n_embd % m->n_head != 0)
-        FAIL("embedding_length %u not divisible by head_count %u", m->n_embd, m->n_head);
-    m->head_dim = m->n_embd / m->n_head;
+    if (m->n_head == 0)
+        FAIL("attention.head_count is 0");
+    /* head_dim is decoupled from embedding_length/head_count on some
+       archs (Qwen3: head_dim=128 regardless of hidden size → q_dim =
+       n_head*head_dim != n_embd); prefer explicit attention.key_length
+       metadata when present. */
+    m->head_dim = (m->n_embd % m->n_head == 0) ? m->n_embd / m->n_head : 0;
+    {
+        uint32_t key_len = 0;
+        if (hparam_u32(m, "attention.key_length", &key_len) && key_len > 0)
+            m->head_dim = key_len;
+    }
+    if (m->head_dim == 0)
+        FAIL("cannot determine head_dim (no attention.key_length and "
+             "embedding_length %u not divisible by head_count %u)",
+             m->n_embd, m->n_head);
     m->rope_dim = m->head_dim;
     hparam_u32(m, "rope.dimension_count", &m->rope_dim);
     if (m->rope_dim > m->head_dim) m->rope_dim = m->head_dim;

@@ -342,7 +342,7 @@ def build_tensors(rng, quant):
     for i in range(NL):
         p = f"blk.{i}."
         add_vec(p + "attn_norm.weight", norm_w())
-        add_mat(p + "attn_q.weight", mat(D, D))
+        add_mat(p + "attn_q.weight", mat(NH * HEAD_DIM, D))
         add_mat(p + "attn_k.weight", mat(kv_dim, D))
         add_mat(p + "attn_v.weight", mat(kv_dim, D))
         if QK_NORM:
@@ -350,7 +350,7 @@ def build_tensors(rng, quant):
             add_vec(p + "attn_q_norm.weight", hw)
             hw = (1.0 + 0.05 * rng.standard_normal(HEAD_DIM)).astype(np.float32)
             add_vec(p + "attn_k_norm.weight", hw)
-        add_mat(p + "attn_output.weight", mat(D, D))
+        add_mat(p + "attn_output.weight", mat(D, NH * HEAD_DIM))
         add_vec(p + "ffn_norm.weight", norm_w())
         add_mat(p + "ffn_gate.weight", mat(FF, D))
         add_mat(p + "ffn_up.weight", mat(FF, D))
@@ -403,6 +403,7 @@ def write_gguf(path, tensors, tokens, types):
     w_kv_u32(f"{ARCH}.feed_forward_length", FF)
     w_kv_u32(f"{ARCH}.attention.head_count", NH)
     w_kv_u32(f"{ARCH}.attention.head_count_kv", NKV)
+    w_kv_u32(f"{ARCH}.attention.key_length", HEAD_DIM)
     w_kv_u32(f"{ARCH}.rope.dimension_count", HEAD_DIM)
     w_kv_f32(f"{ARCH}.rope.freq_base", 10000.0)
     w_kv_f32(f"{ARCH}.attention.layer_norm_rms_epsilon", 1e-5)
@@ -445,7 +446,7 @@ def write_gguf(path, tensors, tokens, types):
 
 
 def main():
-    global D, FF, HEAD_DIM, ARCH, QK_NORM
+    global D, FF, HEAD_DIM, NH, ARCH, QK_NORM
     ap = argparse.ArgumentParser()
     ap.add_argument("--quant", choices=["f32", "f16", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1"] + list(K_QUANTS),
                     default="f32")
@@ -459,13 +460,18 @@ def main():
                     help="embedding dim override (K-quants need d %% 256 == 0 "
                          "for every matrix to be stored as K; else Q8_0 fallback)")
     ap.add_argument("--ff", type=int, default=None, help="feed-forward dim override")
+    ap.add_argument("--nh", type=int, default=None, help="attention head count override")
+    ap.add_argument("--hd", type=int, default=None,
+                    help="head_dim override (decoupled q_dim = nh*hd != d, Qwen3-style)")
     ap.add_argument("--name", default=None, help="output model name (default: quant)")
     args = ap.parse_args()
     ARCH = args.arch
     QK_NORM = args.qk_norm
+    if args.nh:
+        NH = args.nh
     if args.d:
         D = args.d
-        HEAD_DIM = D // NH
+    HEAD_DIM = args.hd if args.hd else D // NH
     if args.ff:
         FF = args.ff
     rng = np.random.default_rng(args.seed)
