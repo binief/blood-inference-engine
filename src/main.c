@@ -274,6 +274,7 @@ static int cmd_run(bood_model_t *m, const opts_t *o, uint32_t ctx) {
         "\n[bood] generated=%d prefill=%.1f tok/s (%.3fs) decode=%.2f tok/s (%.3fs)\n",
         gen, nptoks / (pre > 0 ? pre : 1e-9), pre,
         gen / (dec > 0 ? dec : 1e-9), dec);
+    if (sess->prof.on) bood_prof_dump(sess);
     free(ptoks); free(prompt_text);
     bood_session_free(sess);
     return 0;

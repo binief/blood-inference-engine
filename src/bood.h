@@ -161,11 +161,31 @@ enum { BOOD_ROPE_AUTO = -1,       /* resolve by arch (see engine.c)   */
        BOOD_ROPE_INTERLEAVED = 0, /* llama GGUF (weights are permuted) */
        BOOD_ROPE_NEOX        = 1  /* qwen2/qwen3 GGUF (rotate_half)    */ };
 
+/* ---- engine profiling (Phase 0 instrumentation, env BOOD_PROFILE) ---- */
+enum {
+    BOOD_P_TOTAL = 0,  /* wall time inside eval_token/eval_prompt       */
+    BOOD_P_MATMUL,     /* bood_matvec / bood_matmat calls (incl. act quant) */
+    BOOD_P_ATTN,       /* attention core: scores + softmax + weighted V   */
+    BOOD_P_NORM,       /* rmsnorm (embedding-wide)                        */
+    BOOD_P_ROPE,       /* RoPE cos/sin cache build + rope_apply           */
+    BOOD_P_EMBD,       /* token embedding dequantization                  */
+    BOOD_P_GLUE,       /* biases, qk-norms, KV memcpy, silu, residuals    */
+    BOOD_P_NCAT
+};
+
 typedef struct bood_session {
     bood_model_t *model;
     uint32_t n_ctx;            /* KV capacity for this session */
     int      n_threads;
     int      rope_mode;
+    /* Phase-0 timers: enabled when BOOD_PROFILE=1 at session creation.
+       ns[] accumulates CLOCK_MONOTONIC nanoseconds per category. */
+    struct {
+        int      on;
+        double   ns[BOOD_P_NCAT];
+        uint64_t token_calls;  /* decode tokens timed */
+        uint64_t prompt_calls; /* prefill calls timed */
+    } prof;
 
     float *kv_k; /* [n_layer][n_ctx][n_kv_dim] */
     float *kv_v;
@@ -203,6 +223,13 @@ int bood_eval_token(bood_session_t *s, int32_t token, uint32_t pos,
 int bood_eval_prompt(bood_session_t *s, const int32_t *tokens,
                      uint32_t n_tokens, uint32_t pos0,
                      const float **logits_out);
+/* Phase-0 profile helpers (engine.c / quant.c). bood_prof_dump prints
+   the per-category split plus activation-quantization time (which runs
+   serially on the calling thread inside every matvec/matmat). */
+void bood_prof_reset(bood_session_t *s);
+void bood_prof_dump(const bood_session_t *s);
+void bood_quant_prof(double *act_s, double *batch_s,
+                     uint64_t *act_calls, uint64_t *batch_calls);
 
 /* ---- sampler ------------------------------------------------------------ */
 typedef struct {

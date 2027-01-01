@@ -15,10 +15,28 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #if defined(__AVX2__) || defined(__F16C__) || defined(__AVX512VNNI__)
 #include <immintrin.h>
 #endif
+
+/* Phase-0 segment timers (see bood_prof_dump near the sampler). */
+static double prof_now_ns_early(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1e9 + (double)ts.tv_nsec;
+}
+#define PROF_DECL(s) \
+    double _pseg = (s)->prof.on ? prof_now_ns_early() : 0.0; \
+    double _pstart = _pseg
+#define PROF_REC(s, cat) do { \
+    if ((s)->prof.on) { double _pn = prof_now_ns_early(); \
+        (s)->prof.ns[cat] += _pn - _pseg; _pseg = _pn; } \
+} while (0)
+#define PROF_END(s) do { \
+    if ((s)->prof.on) (s)->prof.ns[BOOD_P_TOTAL] += prof_now_ns_early() - _pstart; \
+} while (0)
 #if defined(_OPENMP)
 #include <omp.h>
 #endif
@@ -237,6 +255,7 @@ bood_session_t *bood_session_new(bood_model_t *m, uint32_t n_ctx,
     if (rope_mode == BOOD_ROPE_AUTO)
         rope_mode = !strcmp(m->arch, "llama") ? BOOD_ROPE_INTERLEAVED : BOOD_ROPE_NEOX;
     s->model = m; s->n_ctx = n_ctx; s->n_threads = n_threads; s->rope_mode = rope_mode;
+    { const char *pe = getenv("BOOD_PROFILE"); s->prof.on = (pe && atoi(pe) != 0); }
 
     uint32_t kv_dim = m->n_head_kv * m->head_dim;
     /* q_dim may differ from n_embd (decoupled head_dim, e.g. Qwen3):
@@ -317,20 +336,25 @@ int bood_eval_token(bood_session_t *s, int32_t token, uint32_t pos,
     uint32_t head_dim = m->head_dim;
     uint32_t group = m->n_head / m->n_head_kv; /* queries per KV head */
 
+    PROF_DECL(s);
     bood_dequant_row(m->tok_embd, (uint64_t)token, s->x, n_embd);
+    PROF_REC(s, BOOD_P_EMBD);
 
     /* one cos/sin pair per (position, freq), reused by all layers/heads */
     if (s->rope_inv_freq)
         rope_cache_pos(s, pos, s->rope_cos, s->rope_sin);
+    PROF_REC(s, BOOD_P_ROPE);
 
     for (uint32_t il = 0; il < m->n_layer; il++) {
         const bood_layer_t *L = &m->layers[il];
 
         /* ---- attention ---- */
         rmsnorm(s->x, (const float *)L->attn_norm->data, s->x_norm, n_embd, m->rms_eps);
+        PROF_REC(s, BOOD_P_NORM);
         bood_matvec(L->attn_q, s->x_norm, s->q);
         bood_matvec(L->attn_k, s->x_norm, s->k);
         bood_matvec(L->attn_v, s->x_norm, s->v);
+        PROF_REC(s, BOOD_P_MATMUL);
         add_bias(s->q, L->q_bias, q_dim);
         add_bias(s->k, L->k_bias, kv_dim);
         add_bias(s->v, L->v_bias, kv_dim);
@@ -346,6 +370,7 @@ int bood_eval_token(bood_session_t *s, int32_t token, uint32_t pos,
                 rmsnorm_head(s->k + h * head_dim, w, s->k + h * head_dim, head_dim, m->rms_eps);
         }
 
+        PROF_REC(s, BOOD_P_GLUE); /* biases + qk head norms above */
         if (s->rope_inv_freq) {
             for (uint32_t h = 0; h < m->n_head; h++)
                 rope_apply_cached(s->q + h * head_dim, s->rope_cos, s->rope_sin,
@@ -354,6 +379,7 @@ int bood_eval_token(bood_session_t *s, int32_t token, uint32_t pos,
                 rope_apply_cached(s->k + h * head_dim, s->rope_cos, s->rope_sin,
                                   m->rope_dim, s->rope_mode);
         }
+        PROF_REC(s, BOOD_P_ROPE);
 
         float *K = s->kv_k + ((size_t)il * s->n_ctx) * kv_dim;
         float *V = s->kv_v + ((size_t)il * s->n_ctx) * kv_dim;
@@ -384,23 +410,35 @@ int bood_eval_token(bood_session_t *s, int32_t token, uint32_t pos,
             }
         }
 
+        PROF_REC(s, BOOD_P_ATTN); /* KV memcpy + scores/softmax/axpy above */
         /* attention output projection + residual (into a temp via ff_mid? no:
            use q buffer? q is dead now — reuse it as the projected vector) */
         bood_matvec(L->attn_out, s->attn, s->q);
+        PROF_REC(s, BOOD_P_MATMUL);
         for (uint32_t i = 0; i < n_embd; i++) s->x[i] += s->q[i];
+        PROF_REC(s, BOOD_P_GLUE);
 
         /* ---- feed-forward (SwiGLU) ---- */
         rmsnorm(s->x, (const float *)L->ffn_norm->data, s->x_norm, n_embd, m->rms_eps);
+        PROF_REC(s, BOOD_P_NORM);
         bood_matvec(L->ffn_gate, s->x_norm, s->ff_gate);
         bood_matvec(L->ffn_up, s->x_norm, s->ff_up);
+        PROF_REC(s, BOOD_P_MATMUL);
         silu_mul(s->ff_gate, s->ff_up, s->ff_mid, m->n_ff);
+        PROF_REC(s, BOOD_P_GLUE);
         bood_matvec(L->ffn_down, s->ff_mid, s->q); /* reuse dead q buffer */
+        PROF_REC(s, BOOD_P_MATMUL);
         for (uint32_t i = 0; i < n_embd; i++) s->x[i] += s->q[i];
+        PROF_REC(s, BOOD_P_GLUE);
     }
 
     rmsnorm(s->x, (const float *)m->output_norm->data, s->x_norm, n_embd, m->rms_eps);
+    PROF_REC(s, BOOD_P_NORM);
     const bood_tensor_t *out_w = m->output ? m->output : m->tok_embd;
     bood_matvec(out_w, s->x_norm, s->logits);
+    PROF_REC(s, BOOD_P_MATMUL);
+    PROF_END(s);
+    s->prof.token_calls++;
     *logits_out = s->logits;
     return 0;
 }
@@ -427,6 +465,7 @@ int bood_eval_prompt(bood_session_t *s, const int32_t *tokens,
     uint32_t half = m->rope_dim / 2;
     uint32_t done = 0;
 
+    PROF_DECL(s);
     while (done < n_tokens) {
         uint32_t T = n_tokens - done < s->batch_cap ? n_tokens - done : s->batch_cap;
         uint32_t base = pos0 + done;
@@ -436,10 +475,12 @@ int bood_eval_prompt(bood_session_t *s, const int32_t *tokens,
                 rope_cache_pos(s, base + t,
                                s->rope_cos + (size_t)t * half,
                                s->rope_sin + (size_t)t * half);
+        PROF_REC(s, BOOD_P_ROPE);
 
         for (uint32_t t = 0; t < T; t++)
             bood_dequant_row(m->tok_embd, (uint64_t)tokens[done + t],
                              s->bx + (size_t)t * n_embd, n_embd);
+        PROF_REC(s, BOOD_P_EMBD);
 
         for (uint32_t il = 0; il < m->n_layer; il++) {
             const bood_layer_t *L = &m->layers[il];
@@ -451,9 +492,11 @@ int bood_eval_prompt(bood_session_t *s, const int32_t *tokens,
                 rmsnorm(s->bx + (size_t)t * n_embd,
                         (const float *)L->attn_norm->data,
                         s->bx_norm + (size_t)t * n_embd, n_embd, m->rms_eps);
+            PROF_REC(s, BOOD_P_NORM);
             bood_matmat(L->attn_q, s->bx_norm, s->bq, T);
             bood_matmat(L->attn_k, s->bx_norm, s->bk, T);
             bood_matmat(L->attn_v, s->bx_norm, s->bv, T);
+            PROF_REC(s, BOOD_P_MATMUL);
             for (uint32_t t = 0; t < T; t++) {
                 add_bias(s->bq + (size_t)t * q_dim, L->q_bias, q_dim);
                 add_bias(s->bk + (size_t)t * kv_dim, L->k_bias, kv_dim);
@@ -487,6 +530,7 @@ int bood_eval_prompt(bood_session_t *s, const int32_t *tokens,
                 memcpy(V + (size_t)(base + t) * kv_dim,
                        s->bv + (size_t)t * kv_dim, kv_dim * sizeof(float));
             }
+            PROF_REC(s, BOOD_P_GLUE); /* biases, qk-norms, rope_apply, KV memcpy */
 
             memset(s->battn, 0, (size_t)T * q_dim * sizeof(float));
             float scale = 1.0f / sqrtf((float)head_dim);
@@ -515,29 +559,37 @@ int bood_eval_prompt(bood_session_t *s, const int32_t *tokens,
                 }
             }
 
+            PROF_REC(s, BOOD_P_ATTN); /* memset + causal attention above */
             /* attn output projection (reuse dead bq) + residual */
             bood_matmat(L->attn_out, s->battn, s->bq, T);
+            PROF_REC(s, BOOD_P_MATMUL);
             for (uint32_t t = 0; t < T; t++)
                 for (uint32_t i = 0; i < n_embd; i++)
                     s->bx[(size_t)t * n_embd + i] += s->bq[(size_t)t * n_embd + i];
+            PROF_REC(s, BOOD_P_GLUE);
 
             /* ---- feed-forward (SwiGLU) ---- */
             for (uint32_t t = 0; t < T; t++)
                 rmsnorm(s->bx + (size_t)t * n_embd,
                         (const float *)L->ffn_norm->data,
                         s->bx_norm + (size_t)t * n_embd, n_embd, m->rms_eps);
+            PROF_REC(s, BOOD_P_NORM);
             bood_matmat(L->ffn_gate, s->bx_norm, s->bff_gate, T);
             bood_matmat(L->ffn_up, s->bx_norm, s->bff_up, T);
+            PROF_REC(s, BOOD_P_MATMUL);
             for (uint32_t t = 0; t < T; t++) {
                 const float *gate = s->bff_gate + (size_t)t * m->n_ff;
                 const float *up = s->bff_up + (size_t)t * m->n_ff;
                 float *mid = s->bff_mid + (size_t)t * m->n_ff;
                 silu_mul(gate, up, mid, m->n_ff);
             }
+            PROF_REC(s, BOOD_P_GLUE);
             bood_matmat(L->ffn_down, s->bff_mid, s->bq, T);
+            PROF_REC(s, BOOD_P_MATMUL);
             for (uint32_t t = 0; t < T; t++)
                 for (uint32_t i = 0; i < n_embd; i++)
                     s->bx[(size_t)t * n_embd + i] += s->bq[(size_t)t * n_embd + i];
+            PROF_REC(s, BOOD_P_GLUE);
         }
 
         done += T;
@@ -546,12 +598,58 @@ int bood_eval_prompt(bood_session_t *s, const int32_t *tokens,
             rmsnorm(s->bx + (size_t)(T - 1) * n_embd,
                     (const float *)m->output_norm->data, s->x_norm,
                     n_embd, m->rms_eps);
+            PROF_REC(s, BOOD_P_NORM);
             const bood_tensor_t *out_w = m->output ? m->output : m->tok_embd;
             bood_matvec(out_w, s->x_norm, s->logits);
+            PROF_REC(s, BOOD_P_MATMUL);
             *logits_out = s->logits;
         }
     }
+    PROF_END(s);
+    s->prof.prompt_calls++;
     return 0;
+}
+
+/* ---- Phase-0 profiling (BOOD_PROFILE=1) --------------------------------
+   Segment timers around the decode/prefill sections. When disabled the
+   macros compile to a single predictable branch on prof.on. Segments
+   are recorded into the *previous* category when PROF_REC runs, so a
+   section ending with PROF_REC(cat) charges everything since the last
+   REC — keep that in mind when editing the instrumented regions. */
+void bood_prof_reset(bood_session_t *s) {
+    if (!s) return;
+    memset(s->prof.ns, 0, sizeof(s->prof.ns));
+    s->prof.token_calls = 0;
+    s->prof.prompt_calls = 0;
+}
+
+void bood_prof_dump(const bood_session_t *s) {
+    if (!s || !s->prof.on) return;
+    static const char *names[BOOD_P_NCAT] = {
+        "total", "matmul", "attn", "norm", "rope", "embd", "glue"
+    };
+    double tot = s->prof.ns[BOOD_P_TOTAL];
+    fprintf(stderr, "[bood-prof] tokens(decode)=%llu prompts=%llu total=%.3fs\n",
+            (unsigned long long)s->prof.token_calls,
+            (unsigned long long)s->prof.prompt_calls, tot * 1e-9);
+    double named = 0.0;
+    for (int i = 1; i < BOOD_P_NCAT; i++) {
+        named += s->prof.ns[i];
+        fprintf(stderr, "[bood-prof]   %-7s %8.3f ms  %6.2f%%\n", names[i],
+                s->prof.ns[i] * 1e-6,
+                tot > 0 ? 100.0 * s->prof.ns[i] / tot : 0.0);
+    }
+    fprintf(stderr, "[bood-prof]   %-7s %8.3f ms  %6.2f%%\n", "other",
+            (tot - named) * 1e-6,
+            tot > 0 ? 100.0 * (tot - named) / tot : 0.0);
+    double act_s = 0, batch_s = 0; uint64_t ac = 0, bc = 0;
+    bood_quant_prof(&act_s, &batch_s, &ac, &bc);
+    fprintf(stderr,
+            "[bood-prof] act-quant: single %.3f ms (%llu calls, %.2f us/call) "
+            "batch %.3f ms (%llu calls)\n",
+            act_s * 1e3, (unsigned long long)ac,
+            ac ? act_s * 1e6 / (double)ac : 0.0,
+            batch_s * 1e3, (unsigned long long)bc);
 }
 
 /* ---- sampler ------------------------------------------------------------ */

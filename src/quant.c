@@ -21,8 +21,29 @@
 #include "bood.h"
 
 #include <math.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+/* Phase-0 activation-quantization timers (always on: two clock reads
+   per call against microseconds of work). quantize_act* runs serially
+   on the calling thread before the parallel row loop, so its cost is
+   pure decode latency while the other thread idles. */
+static _Atomic uint64_t g_act_ns = 0, g_act_calls = 0;
+static _Atomic uint64_t g_batch_ns = 0, g_batch_calls = 0;
+static double quant_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1e9 + (double)ts.tv_nsec;
+}
+void bood_quant_prof(double *act_s, double *batch_s,
+                     uint64_t *act_calls, uint64_t *batch_calls) {
+    *act_s = (double)atomic_load(&g_act_ns) * 1e-9;
+    *batch_s = (double)atomic_load(&g_batch_ns) * 1e-9;
+    *act_calls = atomic_load(&g_act_calls);
+    *batch_calls = atomic_load(&g_batch_calls);
+}
 
 #if defined(__AVX2__) || defined(__F16C__) || defined(__AVX512VNNI__)
 #include <immintrin.h>
@@ -355,6 +376,56 @@ void bood_dequant_row(const bood_tensor_t *w, uint64_t row,
    pass over the activations per matvec instead of one per weight row. */
 static void quantize_one_block(const float *xb, int cnt, int8_t *qb,
                                float *scale_out, int32_t *sum_out) {
+#if defined(__AVX2__) && defined(__SSE4_1__)
+    /* Vectorized full-block path (the common case). Rounding is
+       round-to-nearest-even (cvtps) vs scalar roundf's half-away:
+       differs only on exact .5 products, well inside the logit
+       tolerances the tests check; the scalar path below stays the
+       reference for tails (cnt<32) and non-AVX2 builds. */
+    if (cnt == 32) {
+        __m256 v0 = _mm256_loadu_ps(xb),     v1 = _mm256_loadu_ps(xb + 8);
+        __m256 v2 = _mm256_loadu_ps(xb + 16), v3 = _mm256_loadu_ps(xb + 24);
+        const __m256 absmask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+        __m256 am = _mm256_max_ps(_mm256_andnot_ps(absmask, v0),
+                                  _mm256_andnot_ps(absmask, v1));
+        am = _mm256_max_ps(am, _mm256_andnot_ps(absmask, v2));
+        am = _mm256_max_ps(am, _mm256_andnot_ps(absmask, v3));
+        __m128 alo = _mm256_castps256_ps128(am), ahi = _mm256_extractf128_ps(am, 1);
+        __m128 a128 = _mm_max_ps(alo, ahi);
+        a128 = _mm_max_ps(a128, _mm_shuffle_ps(a128, a128, _MM_SHUFFLE(1, 0, 3, 2)));
+        a128 = _mm_max_ps(a128, _mm_shuffle_ps(a128, a128, _MM_SHUFFLE(1, 1, 1, 1)));
+        float amax = _mm_cvtss_f32(a128);
+        if (amax > 0.0f) {
+            float scale = amax / 127.0f;
+            *scale_out = scale;
+            __m256 inv = _mm256_set1_ps(1.0f / scale);
+            const __m256i lo127 = _mm256_set1_epi32(-127), hi127 = _mm256_set1_epi32(127);
+            __m128i g[8];
+            const __m256 vs[4] = { v0, v1, v2, v3 };
+            __m128i sumv = _mm_setzero_si128();
+            for (int c = 0; c < 4; c++) {
+                __m256i t = _mm256_cvtps_epi32(_mm256_mul_ps(vs[c], inv));
+                t = _mm256_max_epi32(t, lo127);
+                t = _mm256_min_epi32(t, hi127);
+                g[2 * c]     = _mm256_castsi256_si128(t);
+                g[2 * c + 1] = _mm256_extracti128_si256(t, 1);
+                sumv = _mm_add_epi32(sumv, g[2 * c]);
+                sumv = _mm_add_epi32(sumv, g[2 * c + 1]);
+            }
+            sumv = _mm_add_epi32(sumv, _mm_shuffle_epi32(sumv, _MM_SHUFFLE(1, 0, 3, 2)));
+            sumv = _mm_add_epi32(sumv, _mm_shuffle_epi32(sumv, _MM_SHUFFLE(2, 3, 0, 1)));
+            *sum_out = _mm_cvtsi128_si32(sumv);
+            __m128i p0 = _mm_packs_epi32(g[0], g[1]);  /* elems 0..7  */
+            __m128i p1 = _mm_packs_epi32(g[2], g[3]);  /* elems 8..15 */
+            __m128i p2 = _mm_packs_epi32(g[4], g[5]);  /* elems 16..23 */
+            __m128i p3 = _mm_packs_epi32(g[6], g[7]);  /* elems 24..31 */
+            _mm_storeu_si128((__m128i *)qb, _mm_packs_epi16(p0, p1));
+            _mm_storeu_si128((__m128i *)(qb + 16), _mm_packs_epi16(p2, p3));
+            return;
+        }
+        /* amax == 0: fall through to scalar (scale := 1, zeros). */
+    }
+#endif
     float amax = 0.0f;
     for (int i = 0; i < cnt; i++) { float a = fabsf(xb[i]); if (a > amax) amax = a; }
     float scale = amax / 127.0f;
@@ -380,6 +451,7 @@ static __thread size_t   tls_cap_blocks = 0; /* in blocks of 32 */
 
 static void quantize_act(const float *x, int64_t n, int8_t **qx_out,
                          float **qs_out, int32_t **qsum_out) {
+    double _t0 = quant_now_ns();
     size_t nb = (size_t)((n + 31) / 32);
     if (nb > tls_cap_blocks) {
         free(tls_qx); free(tls_qs); free(tls_qsum);
@@ -397,6 +469,8 @@ static void quantize_act(const float *x, int64_t n, int8_t **qx_out,
     *qx_out = tls_qx;
     *qs_out = tls_qs;
     *qsum_out = tls_qsum;
+    atomic_fetch_add(&g_act_ns, (uint64_t)(quant_now_ns() - _t0));
+    atomic_fetch_add(&g_act_calls, 1);
 }
 
 /* Batched variant: x is [ntok][n]; outputs are flat [ntok][nb] blocks
@@ -410,6 +484,7 @@ static __thread size_t   tls_bcap_blocks = 0; /* total blocks, all tokens */
 static void quantize_act_batch(const float *x, int64_t n, uint32_t ntok,
                                int8_t **qx_out, float **qs_out,
                                int32_t **qsum_out, int64_t *nb_out) {
+    double _t0 = quant_now_ns();
     int64_t nb = (n + 31) / 32;
     size_t total = (size_t)ntok * (size_t)nb;
     if (total > tls_bcap_blocks) {
@@ -435,6 +510,8 @@ static void quantize_act_batch(const float *x, int64_t n, uint32_t ntok,
     *qs_out = tls_bqs;
     *qsum_out = tls_bqsum;
     *nb_out = nb;
+    atomic_fetch_add(&g_batch_ns, (uint64_t)(quant_now_ns() - _t0));
+    atomic_fetch_add(&g_batch_calls, 1);
 }
 
 /* ---- scalar reference matvec (any supported type, via dequant) ------- */
