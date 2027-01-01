@@ -29,6 +29,7 @@ typedef struct {
     bool verbose;
     bool debug_logits;
     bool print_ids;
+    int spec_draft; /* >0: lookup-speculation draft length (--spec N) */
 } opts_t;
 
 static double now_s(void) {
@@ -63,7 +64,9 @@ static void usage(const char *argv0) {
         "      --port N            serve port (default 8080)\n"
         "  -v, --verbose           model/timing info to stderr\n"
         "      --debug-logits      print top-5 logits after the prompt\n"
-        "      --print-ids         print generated token ids to stderr\n",
+        "      --print-ids         print generated token ids to stderr\n"
+        "      --spec N            lookup speculation, draft up to N tokens\n"
+        "                        (greedy only; env BOOD_SPEC=N)\n",
         argv0, argv0, argv0, argv0, argv0);
 }
 
@@ -76,6 +79,7 @@ static bool parse_opts(int argc, char **argv, int start, opts_t *o, const char *
     o->chat = -1; o->rope_mode = BOOD_ROPE_AUTO;
     o->seed = 1234; o->host = "0.0.0.0"; o->port = 8080;
     o->verbose = false; o->debug_logits = false; o->print_ids = false;
+    { const char *se = getenv("BOOD_SPEC"); o->spec_draft = se ? atoi(se) : 0; }
     for (int i = start + 1; i < argc; i++) {
         const char *a = argv[i];
         #define ARG_VAL() (i + 1 < argc ? argv[++i] : NULL)
@@ -106,6 +110,7 @@ static bool parse_opts(int argc, char **argv, int start, opts_t *o, const char *
         else if (!strcmp(a, "-v") || !strcmp(a, "--verbose")) { o->verbose = true; }
         else if (!strcmp(a, "--debug-logits")) { o->debug_logits = true; }
         else if (!strcmp(a, "--print-ids")) { o->print_ids = true; }
+        else if (!strcmp(a, "--spec")) { o->spec_draft = atoi(ARG_VAL()); }
         else { fprintf(stderr, "unknown option '%s'\n", a); return false; }
         #undef ARG_VAL
     }
@@ -180,6 +185,38 @@ static int generate(bood_session_t *sess, bood_model_t *m,
     bood_sample_params_t sp = { o->temp, o->top_p, o->top_k,
                                 o->repeat_penalty, o->repeat_last_n };
     uint64_t rng = o->seed ? o->seed : 0x1234567ULL;
+    if (o->spec_draft > 0) {
+        int32_t *outt = (int32_t *)malloc((size_t)(o->predict > 0 ? o->predict : 1) * sizeof(int32_t));
+        uint64_t stats[3] = {0, 0, 0};
+        double pf = 0, dc = 0;
+        int gen = bood_generate_spec(sess, prompt_toks, n_prompt, o->predict,
+                                     &sp, &rng, o->spec_draft, outt,
+                                     stats, &pf, &dc);
+        if (gen < 0) { free(outt); return -1; }
+        *prefill_s = pf; *decode_s = dc;
+        if (print_out) {
+            char *piece = NULL; uint32_t plen = 0, pcap = 0;
+            for (int i = 0; i < gen; i++) {
+                plen = 0;
+                if (bood_token_bytes(m, outt[i], true, &piece, &plen, &pcap) == 0 && plen)
+                    fwrite(piece, 1, plen, stdout);
+                if (o->print_ids)
+                    fprintf(stderr, "[bood] tok %d at pos %u\n", outt[i],
+                            n_prompt + (uint32_t)i);
+            }
+            fflush(stdout);
+            free(piece);
+        }
+        fprintf(stderr,
+            "[bood] spec rounds=%llu drafted=%llu accepted=%llu "
+            "accept=%.1f%% tok/round=%.2f\n",
+            (unsigned long long)stats[0], (unsigned long long)stats[1],
+            (unsigned long long)stats[2],
+            stats[1] ? 100.0 * (double)stats[2] / (double)stats[1] : 0.0,
+            stats[0] ? (double)gen / (double)stats[0] : 0.0);
+        free(outt);
+        return gen;
+    }
     uint32_t hist_cap = n_prompt + (uint32_t)o->predict + 16;
     int32_t *history = (int32_t *)malloc(hist_cap * sizeof(int32_t));
     uint32_t hist_n = 0;
@@ -274,6 +311,7 @@ static int cmd_run(bood_model_t *m, const opts_t *o, uint32_t ctx) {
         "\n[bood] generated=%d prefill=%.1f tok/s (%.3fs) decode=%.2f tok/s (%.3fs)\n",
         gen, nptoks / (pre > 0 ? pre : 1e-9), pre,
         gen / (dec > 0 ? dec : 1e-9), dec);
+    if (sess->prof.on) bood_prof_dump(sess);
     free(ptoks); free(prompt_text);
     bood_session_free(sess);
     return 0;

@@ -19,10 +19,32 @@
  * remaining tokens.
  */
 #include "bood.h"
+#include "iq_tables.h" /* IQ grid/codebook tables (ggml format constants) */
 
 #include <math.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+/* Phase-0 activation-quantization timers (always on: two clock reads
+   per call against microseconds of work). quantize_act* runs serially
+   on the calling thread before the parallel row loop, so its cost is
+   pure decode latency while the other thread idles. */
+static _Atomic uint64_t g_act_ns = 0, g_act_calls = 0;
+static _Atomic uint64_t g_batch_ns = 0, g_batch_calls = 0;
+static double quant_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1e9 + (double)ts.tv_nsec;
+}
+void bood_quant_prof(double *act_s, double *batch_s,
+                     uint64_t *act_calls, uint64_t *batch_calls) {
+    *act_s = (double)atomic_load(&g_act_ns) * 1e-9;
+    *batch_s = (double)atomic_load(&g_batch_ns) * 1e-9;
+    *act_calls = atomic_load(&g_act_calls);
+    *batch_calls = atomic_load(&g_batch_calls);
+}
 
 #if defined(__AVX2__) || defined(__F16C__) || defined(__AVX512VNNI__)
 #include <immintrin.h>
@@ -43,6 +65,11 @@ int bood_ggml_block_size(uint32_t type) {
     case BOOD_GGML_Q4_K: return 256;
     case 13 /*Q5_K*/: return 256;
     case BOOD_GGML_Q6_K: return 256;
+    case BOOD_GGML_IQ4_NL: return 32;
+    case BOOD_GGML_IQ2_XXS: case BOOD_GGML_IQ2_XS: case BOOD_GGML_IQ2_S:
+    case BOOD_GGML_IQ3_XXS: case BOOD_GGML_IQ3_S:
+    case BOOD_GGML_IQ1_S: case BOOD_GGML_IQ1_M: case BOOD_GGML_IQ4_XS:
+        return 256;
     default: return 0;
     }
 }
@@ -61,6 +88,15 @@ int bood_ggml_type_size(uint32_t type) {
     case BOOD_GGML_Q4_K: return 144;
     case 13: return 176;  /* Q5_K */
     case BOOD_GGML_Q6_K: return 210;
+    case BOOD_GGML_IQ4_NL: return 18;   /* 32 elems */
+    case BOOD_GGML_IQ2_XXS: return 66;  /* 256 elems */
+    case BOOD_GGML_IQ2_XS: return 74;
+    case BOOD_GGML_IQ2_S: return 82;
+    case BOOD_GGML_IQ3_XXS: return 98;
+    case BOOD_GGML_IQ3_S: return 110;
+    case BOOD_GGML_IQ1_S: return 50;
+    case BOOD_GGML_IQ1_M: return 56;
+    case BOOD_GGML_IQ4_XS: return 136;
     default: return 0;
     }
 }
@@ -72,6 +108,9 @@ bool bood_ggml_supported(uint32_t type) {
     case BOOD_GGML_Q8_0:
     case BOOD_GGML_Q2_K: case BOOD_GGML_Q3_K:
     case BOOD_GGML_Q4_K: case BOOD_GGML_Q5_K: case BOOD_GGML_Q6_K:
+    case BOOD_GGML_IQ2_XXS: case BOOD_GGML_IQ2_XS: case BOOD_GGML_IQ2_S:
+    case BOOD_GGML_IQ3_XXS: case BOOD_GGML_IQ3_S: case BOOD_GGML_IQ4_NL:
+    case BOOD_GGML_IQ4_XS: case BOOD_GGML_IQ1_S: case BOOD_GGML_IQ1_M:
         return true;
     default: return false;
     }
@@ -338,6 +377,248 @@ void bood_dequant_row(const bood_tensor_t *w, uint64_t row,
         }
         for (uint64_t i = nb * 256; i < ncol; i++) out[i] = 0.0f;
         return; }
+    /* ---- IQ quants: scalar dequant (ggml dequantize_row_* semantics).
+       These run through matvec_scalar / per-token matmat fallback;
+       vectorized kernels are future work. ---- */
+    case BOOD_GGML_IQ4_NL: {
+        uint64_t nb = ncol / 32;
+        const uint8_t *r = base + row * nb * 18;
+        for (uint64_t b = 0; b < nb; b++) {
+            const uint8_t *blk = r + b * 18;
+            float d = rd_f16(blk);
+            const uint8_t *qs = blk + 2;
+            float *o = out + b * 32;
+            for (int j = 0; j < 16; j++) {
+                o[j] = d * (float)bood_kvalues_iq4nl[qs[j] & 0xf];
+                o[j + 16] = d * (float)bood_kvalues_iq4nl[qs[j] >> 4];
+            }
+        }
+        for (uint64_t i = nb * 32; i < ncol; i++) out[i] = 0.0f;
+        return; }
+    case BOOD_GGML_IQ4_XS: {
+        uint64_t nb = ncol / 256;
+        const uint8_t *r = base + row * nb * 136;
+        for (uint64_t b = 0; b < nb; b++) {
+            const uint8_t *blk = r + b * 136;
+            float d = rd_f16(blk);
+            uint16_t sh; memcpy(&sh, blk + 2, 2);
+            const uint8_t *sl = blk + 4, *qs = blk + 8;
+            float *o = out + b * 256;
+            for (int ib = 0; ib < 8; ib++) {
+                int ls = (int)((sl[ib / 2] >> (4 * (ib % 2))) & 0xf) |
+                         (int)(((sh >> (2 * ib)) & 3) << 4);
+                float dl = d * (float)(ls - 32);
+                for (int j = 0; j < 16; j++) {
+                    o[j] = dl * (float)bood_kvalues_iq4nl[qs[j] & 0xf];
+                    o[j + 16] = dl * (float)bood_kvalues_iq4nl[qs[j] >> 4];
+                }
+                o += 32; qs += 16;
+            }
+        }
+        for (uint64_t i = nb * 256; i < ncol; i++) out[i] = 0.0f;
+        return; }
+    case BOOD_GGML_IQ2_XXS: {
+        uint64_t nb = ncol / 256;
+        const uint8_t *r = base + row * nb * 66;
+        for (uint64_t b = 0; b < nb; b++) {
+            const uint8_t *blk = r + b * 66;
+            float d = rd_f16(blk);
+            const uint8_t *qs = blk + 2;
+            float *o = out + b * 256;
+            for (int ib = 0; ib < 8; ib++) {
+                uint32_t a0, a1;
+                memcpy(&a0, qs + 8 * ib, 4);
+                memcpy(&a1, qs + 8 * ib + 4, 4);
+                float db = d * (0.5f + (float)(a1 >> 28)) * 0.25f;
+                for (int l = 0; l < 4; l++) {
+                    const uint8_t *grid = (const uint8_t *)(bood_iq2xxs_grid + ((a0 >> (8 * l)) & 0xff));
+                    uint8_t signs = bood_ksigns_iq2xs[(a1 >> (7 * l)) & 127];
+                    for (int j = 0; j < 8; j++)
+                        o[j] = db * (float)grid[j] *
+                               (signs & bood_kmask_iq2xs[j] ? -1.0f : 1.0f);
+                    o += 8;
+                }
+            }
+        }
+        for (uint64_t i = nb * 256; i < ncol; i++) out[i] = 0.0f;
+        return; }
+    case BOOD_GGML_IQ2_XS: {
+        uint64_t nb = ncol / 256;
+        const uint8_t *r = base + row * nb * 74;
+        for (uint64_t b = 0; b < nb; b++) {
+            const uint8_t *blk = r + b * 74;
+            float d = rd_f16(blk);
+            const uint8_t *qs = blk + 2, *scales = blk + 66;
+            float *o = out + b * 256;
+            for (int ib = 0; ib < 8; ib++) {
+                float db[2];
+                db[0] = d * (0.5f + (float)(scales[ib] & 0xf)) * 0.25f;
+                db[1] = d * (0.5f + (float)(scales[ib] >> 4)) * 0.25f;
+                for (int l = 0; l < 4; l++) {
+                    uint16_t q; memcpy(&q, qs + 8 * ib + 2 * l, 2);
+                    const uint8_t *grid = (const uint8_t *)(bood_iq2xs_grid + (q & 511));
+                    uint8_t signs = bood_ksigns_iq2xs[q >> 9];
+                    for (int j = 0; j < 8; j++)
+                        o[j] = db[l / 2] * (float)grid[j] *
+                               (signs & bood_kmask_iq2xs[j] ? -1.0f : 1.0f);
+                    o += 8;
+                }
+            }
+        }
+        for (uint64_t i = nb * 256; i < ncol; i++) out[i] = 0.0f;
+        return; }
+    case BOOD_GGML_IQ2_S: {
+        uint64_t nb = ncol / 256;
+        const uint8_t *r = base + row * nb * 82;
+        for (uint64_t b = 0; b < nb; b++) {
+            const uint8_t *blk = r + b * 82;
+            float d = rd_f16(blk);
+            const uint8_t *qs = blk + 2, *qh = blk + 66, *scales = blk + 74;
+            const uint8_t *signs = qs + 32;
+            float *o = out + b * 256;
+            for (int ib = 0; ib < 8; ib++) {
+                float db[2];
+                db[0] = d * (0.5f + (float)(scales[ib] & 0xf)) * 0.25f;
+                db[1] = d * (0.5f + (float)(scales[ib] >> 4)) * 0.25f;
+                for (int l = 0; l < 4; l++) {
+                    const uint8_t *grid = (const uint8_t *)(bood_iq2s_grid +
+                        (qs[l] | ((qh[ib] << (8 - 2 * l)) & 0x300)));
+                    for (int j = 0; j < 8; j++)
+                        o[j] = db[l / 2] * (float)grid[j] *
+                               (signs[l] & bood_kmask_iq2xs[j] ? -1.0f : 1.0f);
+                    o += 8;
+                }
+                qs += 4; signs += 4;
+            }
+        }
+        for (uint64_t i = nb * 256; i < ncol; i++) out[i] = 0.0f;
+        return; }
+    case BOOD_GGML_IQ3_XXS: {
+        uint64_t nb = ncol / 256;
+        const uint8_t *r = base + row * nb * 98;
+        for (uint64_t b = 0; b < nb; b++) {
+            const uint8_t *blk = r + b * 98;
+            float d = rd_f16(blk);
+            const uint8_t *qs = blk + 2;
+            const uint8_t *sas = qs + 64;
+            float *o = out + b * 256;
+            for (int ib = 0; ib < 8; ib++) {
+                uint32_t aux; memcpy(&aux, sas + 4 * ib, 4);
+                float db = d * (0.5f + (float)(aux >> 28)) * 0.5f;
+                for (int l = 0; l < 4; l++) {
+                    uint8_t signs = bood_ksigns_iq2xs[(aux >> (7 * l)) & 127];
+                    const uint8_t *g1 = (const uint8_t *)(bood_iq3xxs_grid + qs[2 * l]);
+                    const uint8_t *g2 = (const uint8_t *)(bood_iq3xxs_grid + qs[2 * l + 1]);
+                    for (int j = 0; j < 4; j++) {
+                        o[j] = db * (float)g1[j] *
+                               (signs & bood_kmask_iq2xs[j] ? -1.0f : 1.0f);
+                        o[j + 4] = db * (float)g2[j] *
+                                   (signs & bood_kmask_iq2xs[j + 4] ? -1.0f : 1.0f);
+                    }
+                    o += 8;
+                }
+                qs += 8;
+            }
+        }
+        for (uint64_t i = nb * 256; i < ncol; i++) out[i] = 0.0f;
+        return; }
+    case BOOD_GGML_IQ3_S: {
+        uint64_t nb = ncol / 256;
+        const uint8_t *r = base + row * nb * 110;
+        for (uint64_t b = 0; b < nb; b++) {
+            const uint8_t *blk = r + b * 110;
+            float d = rd_f16(blk);
+            const uint8_t *qs = blk + 2, *qh = blk + 66, *signs = blk + 74,
+                          *scales = blk + 106;
+            float *o = out + b * 256;
+            for (int ib = 0; ib < 8; ib += 2) {
+                float db1 = d * (1.0f + 2.0f * (float)(scales[ib / 2] & 0xf));
+                float db2 = d * (1.0f + 2.0f * (float)(scales[ib / 2] >> 4));
+                for (int half = 0; half < 2; half++) {
+                    float db = half ? db2 : db1;
+                    const uint8_t *qhb = qh + half;
+                    for (int l = 0; l < 4; l++) {
+                        const uint8_t *g1 = (const uint8_t *)(bood_iq3s_grid +
+                            (qs[2 * l] | ((qhb[0] << (8 - 2 * l)) & 256)));
+                        const uint8_t *g2 = (const uint8_t *)(bood_iq3s_grid +
+                            (qs[2 * l + 1] | ((qhb[0] << (7 - 2 * l)) & 256)));
+                        for (int j = 0; j < 4; j++) {
+                            o[j] = db * (float)g1[j] *
+                                   (signs[l] & bood_kmask_iq2xs[j] ? -1.0f : 1.0f);
+                            o[j + 4] = db * (float)g2[j] *
+                                       (signs[l] & bood_kmask_iq2xs[j + 4] ? -1.0f : 1.0f);
+                        }
+                        o += 8;
+                    }
+                    qs += 8; signs += 4;
+                }
+                qh += 2;
+            }
+        }
+        for (uint64_t i = nb * 256; i < ncol; i++) out[i] = 0.0f;
+        return; }
+    case BOOD_GGML_IQ1_S: {
+        uint64_t nb = ncol / 256;
+        const uint8_t *r = base + row * nb * 50;
+        for (uint64_t b = 0; b < nb; b++) {
+            const uint8_t *blk = r + b * 50;
+            float d = rd_f16(blk);
+            const uint8_t *qs = blk + 2;
+            const uint16_t *qh = (const uint16_t *)(blk + 34);
+            float *o = out + b * 256;
+            for (int ib = 0; ib < 8; ib++) {
+                uint16_t qh16; memcpy(&qh16, &qh[ib], 2);
+                float dl = d * (float)(2 * ((qh16 >> 12) & 7) + 1);
+                float delta = (qh16 & 0x8000) ? -0.125f : 0.125f;
+                for (int l = 0; l < 4; l++) {
+                    const int8_t *grid = (const int8_t *)(bood_iq1s_grid +
+                        (qs[l] | (((qh16 >> (3 * l)) & 7) << 8)));
+                    for (int j = 0; j < 8; j++) o[j] = dl * ((float)grid[j] + delta);
+                    o += 8;
+                }
+                qs += 4;
+            }
+        }
+        for (uint64_t i = nb * 256; i < ncol; i++) out[i] = 0.0f;
+        return; }
+    case BOOD_GGML_IQ1_M: {
+        uint64_t nb = ncol / 256;
+        const uint8_t *r = base + row * nb * 56;
+        for (uint64_t b = 0; b < nb; b++) {
+            const uint8_t *blk = r + b * 56;
+            const uint8_t *qs = blk, *qh = blk + 32;
+            const uint16_t *sc = (const uint16_t *)(blk + 48);
+            uint16_t scv[4];
+            for (int i = 0; i < 4; i++) memcpy(&scv[i], &sc[i], 2);
+            uint16_t scale_bits = (uint16_t)((scv[0] >> 12) |
+                ((scv[1] >> 8) & 0x00f0) | ((scv[2] >> 4) & 0x0f00) |
+                (scv[3] & 0xf000));
+            float d = bood_fp16_to_f32(scale_bits);
+            float *o = out + b * 256;
+            for (int ib = 0; ib < 8; ib++) {
+                float dl1 = d * (float)(2 * ((scv[ib / 2] >> (6 * (ib % 2))) & 7) + 1);
+                float dl2 = d * (float)(2 * ((scv[ib / 2] >> (6 * (ib % 2) + 3)) & 7) + 1);
+                uint16_t idx[4];
+                idx[0] = (uint16_t)(qs[0] | ((qh[0] << 8) & 0x700));
+                idx[1] = (uint16_t)(qs[1] | ((qh[0] << 4) & 0x700));
+                idx[2] = (uint16_t)(qs[2] | ((qh[1] << 8) & 0x700));
+                idx[3] = (uint16_t)(qs[3] | ((qh[1] << 4) & 0x700));
+                float delta[4];
+                delta[0] = (qh[0] & 0x08) ? -0.125f : 0.125f;
+                delta[1] = (qh[0] & 0x80) ? -0.125f : 0.125f;
+                delta[2] = (qh[1] & 0x08) ? -0.125f : 0.125f;
+                delta[3] = (qh[1] & 0x80) ? -0.125f : 0.125f;
+                for (int l = 0; l < 4; l++) {
+                    const int8_t *grid = (const int8_t *)(bood_iq1s_grid + idx[l]);
+                    float dl = l < 2 ? dl1 : dl2;
+                    for (int j = 0; j < 8; j++) o[j] = dl * ((float)grid[j] + delta[l]);
+                    o += 8;
+                }
+                qs += 4; qh += 2;
+            }
+        }
+        for (uint64_t i = nb * 256; i < ncol; i++) out[i] = 0.0f;
+        return; }
     default:
         for (uint64_t i = 0; i < ncol; i++) out[i] = 0.0f;
         return;
@@ -355,6 +636,56 @@ void bood_dequant_row(const bood_tensor_t *w, uint64_t row,
    pass over the activations per matvec instead of one per weight row. */
 static void quantize_one_block(const float *xb, int cnt, int8_t *qb,
                                float *scale_out, int32_t *sum_out) {
+#if defined(__AVX2__) && defined(__SSE4_1__)
+    /* Vectorized full-block path (the common case). Rounding is
+       round-to-nearest-even (cvtps) vs scalar roundf's half-away:
+       differs only on exact .5 products, well inside the logit
+       tolerances the tests check; the scalar path below stays the
+       reference for tails (cnt<32) and non-AVX2 builds. */
+    if (cnt == 32) {
+        __m256 v0 = _mm256_loadu_ps(xb),     v1 = _mm256_loadu_ps(xb + 8);
+        __m256 v2 = _mm256_loadu_ps(xb + 16), v3 = _mm256_loadu_ps(xb + 24);
+        const __m256 absmask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+        __m256 am = _mm256_max_ps(_mm256_andnot_ps(absmask, v0),
+                                  _mm256_andnot_ps(absmask, v1));
+        am = _mm256_max_ps(am, _mm256_andnot_ps(absmask, v2));
+        am = _mm256_max_ps(am, _mm256_andnot_ps(absmask, v3));
+        __m128 alo = _mm256_castps256_ps128(am), ahi = _mm256_extractf128_ps(am, 1);
+        __m128 a128 = _mm_max_ps(alo, ahi);
+        a128 = _mm_max_ps(a128, _mm_shuffle_ps(a128, a128, _MM_SHUFFLE(1, 0, 3, 2)));
+        a128 = _mm_max_ps(a128, _mm_shuffle_ps(a128, a128, _MM_SHUFFLE(1, 1, 1, 1)));
+        float amax = _mm_cvtss_f32(a128);
+        if (amax > 0.0f) {
+            float scale = amax / 127.0f;
+            *scale_out = scale;
+            __m256 inv = _mm256_set1_ps(1.0f / scale);
+            const __m256i lo127 = _mm256_set1_epi32(-127), hi127 = _mm256_set1_epi32(127);
+            __m128i g[8];
+            const __m256 vs[4] = { v0, v1, v2, v3 };
+            __m128i sumv = _mm_setzero_si128();
+            for (int c = 0; c < 4; c++) {
+                __m256i t = _mm256_cvtps_epi32(_mm256_mul_ps(vs[c], inv));
+                t = _mm256_max_epi32(t, lo127);
+                t = _mm256_min_epi32(t, hi127);
+                g[2 * c]     = _mm256_castsi256_si128(t);
+                g[2 * c + 1] = _mm256_extracti128_si256(t, 1);
+                sumv = _mm_add_epi32(sumv, g[2 * c]);
+                sumv = _mm_add_epi32(sumv, g[2 * c + 1]);
+            }
+            sumv = _mm_add_epi32(sumv, _mm_shuffle_epi32(sumv, _MM_SHUFFLE(1, 0, 3, 2)));
+            sumv = _mm_add_epi32(sumv, _mm_shuffle_epi32(sumv, _MM_SHUFFLE(2, 3, 0, 1)));
+            *sum_out = _mm_cvtsi128_si32(sumv);
+            __m128i p0 = _mm_packs_epi32(g[0], g[1]);  /* elems 0..7  */
+            __m128i p1 = _mm_packs_epi32(g[2], g[3]);  /* elems 8..15 */
+            __m128i p2 = _mm_packs_epi32(g[4], g[5]);  /* elems 16..23 */
+            __m128i p3 = _mm_packs_epi32(g[6], g[7]);  /* elems 24..31 */
+            _mm_storeu_si128((__m128i *)qb, _mm_packs_epi16(p0, p1));
+            _mm_storeu_si128((__m128i *)(qb + 16), _mm_packs_epi16(p2, p3));
+            return;
+        }
+        /* amax == 0: fall through to scalar (scale := 1, zeros). */
+    }
+#endif
     float amax = 0.0f;
     for (int i = 0; i < cnt; i++) { float a = fabsf(xb[i]); if (a > amax) amax = a; }
     float scale = amax / 127.0f;
@@ -380,6 +711,7 @@ static __thread size_t   tls_cap_blocks = 0; /* in blocks of 32 */
 
 static void quantize_act(const float *x, int64_t n, int8_t **qx_out,
                          float **qs_out, int32_t **qsum_out) {
+    double _t0 = quant_now_ns();
     size_t nb = (size_t)((n + 31) / 32);
     if (nb > tls_cap_blocks) {
         free(tls_qx); free(tls_qs); free(tls_qsum);
@@ -397,6 +729,8 @@ static void quantize_act(const float *x, int64_t n, int8_t **qx_out,
     *qx_out = tls_qx;
     *qs_out = tls_qs;
     *qsum_out = tls_qsum;
+    atomic_fetch_add(&g_act_ns, (uint64_t)(quant_now_ns() - _t0));
+    atomic_fetch_add(&g_act_calls, 1);
 }
 
 /* Batched variant: x is [ntok][n]; outputs are flat [ntok][nb] blocks
@@ -410,6 +744,7 @@ static __thread size_t   tls_bcap_blocks = 0; /* total blocks, all tokens */
 static void quantize_act_batch(const float *x, int64_t n, uint32_t ntok,
                                int8_t **qx_out, float **qs_out,
                                int32_t **qsum_out, int64_t *nb_out) {
+    double _t0 = quant_now_ns();
     int64_t nb = (n + 31) / 32;
     size_t total = (size_t)ntok * (size_t)nb;
     if (total > tls_bcap_blocks) {
@@ -419,11 +754,19 @@ static void quantize_act_batch(const float *x, int64_t n, uint32_t ntok,
         tls_bqsum = (int32_t *)malloc(total * sizeof(int32_t));
         tls_bcap_blocks = total;
     }
+    /* tokens are independent slices of the scratch; parallelize for
+       full chunks (was serial: the other core idled through it).
+       NOTE: the buffers are __thread locals of the calling thread —
+       workers would see NULL copies, so capture plain locals first. */
+    int8_t *bqx = tls_bqx;
+    float *bqs = tls_bqs;
+    int32_t *bqsum = tls_bqsum;
+    #pragma omp parallel for schedule(static) if(total >= 1024)
     for (uint32_t t = 0; t < ntok; t++) {
         const float *xt = x + (size_t)t * (size_t)n;
-        int8_t *qxt = tls_bqx + (size_t)t * (size_t)nb * 32;
-        float *qst = tls_bqs + (size_t)t * (size_t)nb;
-        int32_t *qsumt = tls_bqsum + (size_t)t * (size_t)nb;
+        int8_t *qxt = bqx + (size_t)t * (size_t)nb * 32;
+        float *qst = bqs + (size_t)t * (size_t)nb;
+        int32_t *qsumt = bqsum + (size_t)t * (size_t)nb;
         for (int64_t b = 0; b < nb; b++) {
             int64_t rem = n - b * 32;
             int cnt = rem < 32 ? (int)rem : 32;
@@ -435,6 +778,18 @@ static void quantize_act_batch(const float *x, int64_t n, uint32_t ntok,
     *qs_out = tls_bqs;
     *qsum_out = tls_bqsum;
     *nb_out = nb;
+    atomic_fetch_add(&g_batch_ns, (uint64_t)(quant_now_ns() - _t0));
+    atomic_fetch_add(&g_batch_calls, 1);
+}
+
+/* Public front-end (engine.c): quantized activations live in
+   thread-local scratch, valid until the next call on this thread. */
+int8_t *bood_quantize_act_batch(const float *x, int64_t n, uint32_t ntok,
+                                float **qs_out, int32_t **qsum_out,
+                                int64_t *nb_out) {
+    int8_t *qx;
+    quantize_act_batch(x, n, ntok, &qx, qs_out, qsum_out, nb_out);
+    return qx;
 }
 
 /* ---- scalar reference matvec (any supported type, via dequant) ------- */
@@ -1961,6 +2316,490 @@ static void matmat_q6_k(const bood_tensor_t *w, const float *x, float *y,
     }
 }
 
+/* ---- grouped repack (Phase 1/2): rows grouped by 4, block-major ----
+   Layout: for group g (rows 4g..4g+3) and block b, the four rows'
+   verbatim type blocks are contiguous. One activation block load then
+   serves 4 rows (matvec) and weight prep is amortized over 4 rows x
+   8 tokens in matmat tiles. Same bytes/param as the mmap layout
+   (Q4_0 additionally gets an fp32 scale side-array). Prototyped in
+   tools/kbench.c lineage (pkG4): matvec L3 +18%, DRAM ~neutral,
+   matmat 111 vs 89 GFLOPS shipped. Only built under AVX2; unpacked
+   tensors and non-AVX2 builds keep the kernels above. */
+#if defined(__AVX2__)
+#define BOOD_GROUP 4
+/* Bias-correction factors for the grouped kernels: the VNNI prep feeds
+   unsigned bytes (nibbles 0..15 resp. w+128), needing the -K*sum(qx)
+   correction; the AVX2 prep already subtracts the bias, so the factor
+   is 0 there. (Applying it under AVX2 was a real bug caught by the
+   x86-64-v3 reference test.) */
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+#define GRP_CORR_Q4_0 8.0f
+#define GRP_CORR_Q8_0 128.0f
+#else
+#define GRP_CORR_Q4_0 0.0f
+#define GRP_CORR_Q8_0 0.0f
+#endif
+static void matvec_q4_0_grouped(const bood_tensor_t *w, const float *x, float *y,
+                                int64_t nrow, int64_t ncol) {
+    int8_t *qx; float *qs; int32_t *qsum;
+    quantize_act(x, ncol, &qx, &qs, &qsum);
+    int64_t nb = ncol / 32;
+    int64_t ng = nrow / BOOD_GROUP;
+    const uint8_t *W = (const uint8_t *)w->packed;
+    const float *S = w->packed_sc;
+    #pragma omp parallel for schedule(static) if(ng >= 128)
+    for (int64_t g = 0; g < ng; g++) {
+        const uint8_t *wg = W + (size_t)g * nb * BOOD_GROUP * 18;
+        const float *sg = S + (size_t)g * nb * BOOD_GROUP;
+        __m256 acc[BOOD_GROUP]; float corr[BOOD_GROUP];
+        for (int r = 0; r < BOOD_GROUP; r++) { acc[r] = _mm256_setzero_ps(); corr[r] = 0.0f; }
+        int64_t b = 0;
+        for (; b + 8 <= nb; b += 8) {
+            if (b + 16 <= nb) { /* stream next batch's weights in early */
+                const uint8_t *pn = wg + (size_t)(b + 8) * BOOD_GROUP * 18;
+                for (int pi = 0; pi < 9; pi++) __builtin_prefetch(pn + pi * 64, 0, 3);
+            }
+            float scs[BOOD_GROUP][8];
+            for (int i = 0; i < 8; i++) {
+                int64_t bb = b + i;
+                __m256i qxv = _mm256_loadu_si256((const __m256i *)(qx + bb * 32));
+                const uint8_t *wb = wg + (size_t)bb * BOOD_GROUP * 18;
+                const float *sb = sg + (size_t)bb * BOOD_GROUP;
+                for (int r = 0; r < BOOD_GROUP; r++) {
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+                    __m256i dv = _mm256_dpbusd_epi32(_mm256_setzero_si256(),
+                        prep_q4_0_vnni(wb + r * 18 + 2), qxv);
+#else
+                    __m256i wp0, wp1;
+                    prep_q4_0_avx2(wb + r * 18 + 2, &wp0, &wp1);
+                    __m256i dv = dotvec_epi16_avx2(wp0, wp1, qx + bb * 32);
+#endif
+                    float sc = sb[r] * qs[bb];
+                    scs[r][i] = sc;
+                    acc[r] = fmadd256_ps(_mm256_set1_ps(sc), _mm256_cvtepi32_ps(dv), acc[r]);
+                }
+            }
+            __m256 qsv = _mm256_cvtepi32_ps(_mm256_loadu_si256((const __m256i *)(qsum + b)));
+            for (int r = 0; r < BOOD_GROUP; r++)
+                corr[r] -= GRP_CORR_Q4_0 * hsum256(fmadd256_ps(_mm256_loadu_ps(scs[r]), qsv,
+                                                      _mm256_setzero_ps()));
+        }
+        for (; b < nb; b++) {
+            __m256i qxv = _mm256_loadu_si256((const __m256i *)(qx + b * 32));
+            const uint8_t *wb = wg + (size_t)b * BOOD_GROUP * 18;
+            const float *sb = sg + (size_t)b * BOOD_GROUP;
+            for (int r = 0; r < BOOD_GROUP; r++) {
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+                __m256i dv = _mm256_dpbusd_epi32(_mm256_setzero_si256(),
+                    prep_q4_0_vnni(wb + r * 18 + 2), qxv);
+#else
+                __m256i wp0, wp1;
+                prep_q4_0_avx2(wb + r * 18 + 2, &wp0, &wp1);
+                __m256i dv = dotvec_epi16_avx2(wp0, wp1, qx + b * 32);
+#endif
+                float sc = sb[r] * qs[b];
+                acc[r] = fmadd256_ps(_mm256_set1_ps(sc), _mm256_cvtepi32_ps(dv), acc[r]);
+                corr[r] -= sc * GRP_CORR_Q4_0 * (float)qsum[b];
+            }
+        }
+        for (int r = 0; r < BOOD_GROUP; r++) y[g * BOOD_GROUP + r] = hsum256(acc[r]) + corr[r];
+    }
+}
+
+static void matvec_q8_0_grouped(const bood_tensor_t *w, const float *x, float *y,
+                                int64_t nrow, int64_t ncol) {
+    int8_t *qx; float *qs; int32_t *qsum;
+    quantize_act(x, ncol, &qx, &qs, &qsum);
+    int64_t nb = ncol / 32;
+    int64_t ng = nrow / BOOD_GROUP;
+    const uint8_t *W = (const uint8_t *)w->packed;
+    #pragma omp parallel for schedule(static) if(ng >= 128)
+    for (int64_t g = 0; g < ng; g++) {
+        const uint8_t *wg = W + (size_t)g * nb * BOOD_GROUP * 34;
+        __m256 acc[BOOD_GROUP]; float corr[BOOD_GROUP];
+        for (int r = 0; r < BOOD_GROUP; r++) { acc[r] = _mm256_setzero_ps(); corr[r] = 0.0f; }
+        int64_t b = 0;
+        for (; b + 8 <= nb; b += 8) {
+            if (b + 16 <= nb) {
+                const uint8_t *pn = wg + (size_t)(b + 8) * BOOD_GROUP * 34;
+                for (int pi = 0; pi < 17; pi++) __builtin_prefetch(pn + pi * 64, 0, 3);
+            }
+            float scs[BOOD_GROUP][8];
+            for (int i = 0; i < 8; i++) {
+                int64_t bb = b + i;
+                __m256i qxv = _mm256_loadu_si256((const __m256i *)(qx + bb * 32));
+                const uint8_t *wb = wg + (size_t)bb * BOOD_GROUP * 34;
+                for (int r = 0; r < BOOD_GROUP; r++) {
+                    const uint8_t *qw = wb + r * 34 + 2;
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+                    __m256i dv = _mm256_dpbusd_epi32(_mm256_setzero_si256(),
+                        prep_q8_vnni256((const int8_t *)qw), qxv);
+#else
+                    __m256i w0 = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)qw));
+                    __m256i w1 = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(qw + 16)));
+                    __m256i dv = dotvec_epi16_avx2(w0, w1, qx + bb * 32);
+#endif
+                    float sc = rd_f16(wb + r * 34) * qs[bb];
+                    scs[r][i] = sc;
+                    acc[r] = fmadd256_ps(_mm256_set1_ps(sc), _mm256_cvtepi32_ps(dv), acc[r]);
+                }
+            }
+            __m256 qsv = _mm256_cvtepi32_ps(_mm256_loadu_si256((const __m256i *)(qsum + b)));
+            for (int r = 0; r < BOOD_GROUP; r++)
+                corr[r] -= GRP_CORR_Q8_0 * hsum256(fmadd256_ps(_mm256_loadu_ps(scs[r]), qsv,
+                                                        _mm256_setzero_ps()));
+        }
+        for (; b < nb; b++) {
+            __m256i qxv = _mm256_loadu_si256((const __m256i *)(qx + b * 32));
+            const uint8_t *wb = wg + (size_t)b * BOOD_GROUP * 34;
+            for (int r = 0; r < BOOD_GROUP; r++) {
+                const uint8_t *qw = wb + r * 34 + 2;
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+                __m256i dv = _mm256_dpbusd_epi32(_mm256_setzero_si256(),
+                    prep_q8_vnni256((const int8_t *)qw), qxv);
+#else
+                __m256i w0 = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)qw));
+                __m256i w1 = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(qw + 16)));
+                __m256i dv = dotvec_epi16_avx2(w0, w1, qx + b * 32);
+#endif
+                float sc = rd_f16(wb + r * 34) * qs[b];
+                acc[r] = fmadd256_ps(_mm256_set1_ps(sc), _mm256_cvtepi32_ps(dv), acc[r]);
+                corr[r] -= sc * GRP_CORR_Q8_0 * (float)qsum[b];
+            }
+        }
+        for (int r = 0; r < BOOD_GROUP; r++) y[g * BOOD_GROUP + r] = hsum256(acc[r]) + corr[r];
+    }
+}
+
+/* grouped matmat: 4-row x 8-token register tiles over full 8-token
+   tiles; a trailing partial tile falls back to the shipped kernel on
+   the subrange (its own activation quantization). */
+static void matmat_q4_0_grouped(const bood_tensor_t *w, const float *x, float *y,
+                                uint32_t ntok, int64_t nrow, int64_t ncol);
+static void matmat_q8_0_grouped(const bood_tensor_t *w, const float *x, float *y,
+                                uint32_t ntok, int64_t nrow, int64_t ncol);
+
+/* prep/dot abstraction so tile bodies need no preprocessor branches */
+typedef struct { __m256i v[2]; } q4wp_t;
+static inline q4wp_t q4_prep(const uint8_t *qw) {
+    q4wp_t r;
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+    r.v[0] = prep_q4_0_vnni(qw); r.v[1] = _mm256_setzero_si256();
+#else
+    prep_q4_0_avx2(qw, &r.v[0], &r.v[1]);
+#endif
+    return r;
+}
+static inline __m256i q4_dot(q4wp_t wp, __m256i qxv, const int8_t *qxptr) {
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+    (void)qxptr;
+    return _mm256_dpbusd_epi32(_mm256_setzero_si256(), wp.v[0], qxv);
+#else
+    (void)qxv;
+    return dotvec_epi16_avx2(wp.v[0], wp.v[1], qxptr);
+#endif
+}
+
+/* Fixed-token-size grouped tiles: acc[RT][NT] stays in registers when
+   RT*NT is small (the shipped kernel's accv[32] stack array caps it at
+   ~89 GFLOPS; a variable-bound tile loop spills the same way, hence
+   one generated function per (NT, RT)). RT<4 splits each 4-row group
+   into sub-tiles — weights still stream once, activations re-read
+   from L1. Sizes: NT=8/RT=4 for prefill chunks (measured best there),
+   RT=2 for odd small NT (speculation batches), RT=4 for NT<=4. */
+#define DEF_Q4_TILE(NT, RT) \
+static void tile_q4_##NT##_##RT(const uint8_t *W, const float *S, const int8_t *qx, \
+                         const float *qs, const int32_t *qsum, int64_t nb, \
+                         int64_t ng, uint32_t tb, float *y, int64_t nrow) { \
+    _Pragma("omp parallel for schedule(static) if(ng >= 128)") \
+    for (int64_t g = 0; g < ng; g++) { \
+        const uint8_t *wg = W + (size_t)g * nb * BOOD_GROUP * 18; \
+        const float *sg = S + (size_t)g * nb * BOOD_GROUP; \
+        for (int rb = 0; rb < BOOD_GROUP; rb += RT) { \
+            __m256 acc[RT][NT]; float corr[RT][NT]; \
+            for (int r = 0; r < RT; r++) \
+                for (int t = 0; t < NT; t++) { acc[r][t] = _mm256_setzero_ps(); corr[r][t] = 0.0f; } \
+            for (int64_t b = 0; b < nb; b++) { \
+                const uint8_t *wb = wg + (size_t)b * BOOD_GROUP * 18; \
+                const float *sb = sg + (size_t)b * BOOD_GROUP; \
+                __m256i qxv[NT]; \
+                for (int t = 0; t < NT; t++) \
+                    qxv[t] = _mm256_loadu_si256((const __m256i *)(qx + ((size_t)(tb + t) * nb + b) * 32)); \
+                for (int r = 0; r < RT; r++) { \
+                    q4wp_t wp = q4_prep(wb + (rb + r) * 18 + 2); \
+                    float dw = sb[rb + r]; \
+                    for (int t = 0; t < NT; t++) { \
+                        size_t tok = (size_t)(tb + t) * (size_t)nb + (size_t)b; \
+                        __m256i dv = q4_dot(wp, qxv[t], qx + tok * 32); \
+                        float sc = dw * qs[tok]; \
+                        acc[r][t] = fmadd256_ps(_mm256_set1_ps(sc), _mm256_cvtepi32_ps(dv), acc[r][t]); \
+                        corr[r][t] -= sc * GRP_CORR_Q4_0 * (float)qsum[tok]; \
+                    } \
+                } \
+            } \
+            for (int r = 0; r < RT; r++) \
+                for (int t = 0; t < NT; t++) \
+                    y[(size_t)(tb + t) * (size_t)nrow + g * BOOD_GROUP + rb + r] = \
+                        hsum256(acc[r][t]) + corr[r][t]; \
+        } \
+    } \
+}
+DEF_Q4_TILE(1, 4)
+DEF_Q4_TILE(2, 4)
+DEF_Q4_TILE(3, 2)
+DEF_Q4_TILE(4, 4)
+DEF_Q4_TILE(5, 2)
+DEF_Q4_TILE(6, 2)
+DEF_Q4_TILE(7, 1)
+DEF_Q4_TILE(8, 4)
+
+static void matmat_q4_0_grouped_q(const bood_tensor_t *w, const int8_t *qx,
+                                  const float *qs, const int32_t *qsum,
+                                  int64_t nb, float *y, uint32_t ntok,
+                                  int64_t nrow) {
+    int64_t ng = nrow / BOOD_GROUP;
+    const uint8_t *W = (const uint8_t *)w->packed;
+    const float *S = w->packed_sc;
+    /* single pass per <=8-token tile: exact-size tile for the tail so
+       a small speculation batch streams each weight once */
+    uint32_t tb = 0;
+    while (tb < ntok) {
+        uint32_t rem = ntok - tb;
+        if (rem >= 8) { tile_q4_8_4(W, S, qx, qs, qsum, nb, ng, tb, y, nrow); tb += 8; continue; }
+        switch (rem) {
+        case 7: tile_q4_7_1(W, S, qx, qs, qsum, nb, ng, tb, y, nrow); break;
+        case 6: tile_q4_6_2(W, S, qx, qs, qsum, nb, ng, tb, y, nrow); break;
+        case 5: tile_q4_5_2(W, S, qx, qs, qsum, nb, ng, tb, y, nrow); break;
+        case 4: tile_q4_4_4(W, S, qx, qs, qsum, nb, ng, tb, y, nrow); break;
+        case 3: tile_q4_3_2(W, S, qx, qs, qsum, nb, ng, tb, y, nrow); break;
+        case 2: tile_q4_2_4(W, S, qx, qs, qsum, nb, ng, tb, y, nrow); break;
+        default: tile_q4_1_4(W, S, qx, qs, qsum, nb, ng, tb, y, nrow); break;
+        }
+        break;
+    }
+}
+
+static void matmat_q4_0_grouped(const bood_tensor_t *w, const float *x, float *y,
+                                uint32_t ntok, int64_t nrow, int64_t ncol) {
+    int8_t *qx; float *qs; int32_t *qsum; int64_t nb;
+    quantize_act_batch(x, ncol, ntok, &qx, &qs, &qsum, &nb);
+    matmat_q4_0_grouped_q(w, qx, qs, qsum, nb, y, ntok, nrow);
+}
+
+
+static void matmat_q8_0_grouped_q(const bood_tensor_t *w, const int8_t *qx,
+                                  const float *qs, const int32_t *qsum,
+                                  int64_t nb, float *y, uint32_t full,
+                                  int64_t nrow) {
+    if (full) {
+        int64_t ng = nrow / BOOD_GROUP;
+        const uint8_t *W = (const uint8_t *)w->packed;
+        #pragma omp parallel for schedule(static) if(ng >= 128)
+        for (int64_t g = 0; g < ng; g++) {
+            const uint8_t *wg = W + (size_t)g * nb * BOOD_GROUP * 34;
+            for (uint32_t tb = 0; tb < full; tb += 8) {
+                __m256 acc[BOOD_GROUP][8]; float corr[BOOD_GROUP][8];
+                for (int r = 0; r < BOOD_GROUP; r++)
+                    for (int t = 0; t < 8; t++) { acc[r][t] = _mm256_setzero_ps(); corr[r][t] = 0.0f; }
+                for (int64_t b = 0; b < nb; b++) {
+                    const uint8_t *wb = wg + (size_t)b * BOOD_GROUP * 34;
+                    __m256i qxv[8];
+                    for (int t = 0; t < 8; t++)
+                        qxv[t] = _mm256_loadu_si256((const __m256i *)(qx + ((size_t)(tb + t) * nb + b) * 32));
+                    for (int r = 0; r < BOOD_GROUP; r++) {
+                        const uint8_t *qw = wb + r * 34 + 2;
+                        float dw = rd_f16(wb + r * 34);
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+                        __m256i wp = prep_q8_vnni256((const int8_t *)qw);
+                        for (int t = 0; t < 8; t++) {
+                            size_t tok = (size_t)(tb + t) * (size_t)nb + (size_t)b;
+                            __m256i dv = _mm256_dpbusd_epi32(_mm256_setzero_si256(), wp, qxv[t]);
+                            float sc = dw * qs[tok];
+                            acc[r][t] = fmadd256_ps(_mm256_set1_ps(sc), _mm256_cvtepi32_ps(dv), acc[r][t]);
+                            corr[r][t] -= sc * GRP_CORR_Q8_0 * (float)qsum[tok];
+                        }
+#else
+                        __m256i w0 = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)qw));
+                        __m256i w1 = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(qw + 16)));
+                        for (int t = 0; t < 8; t++) {
+                            size_t tok = (size_t)(tb + t) * (size_t)nb + (size_t)b;
+                            __m256i dv = dotvec_epi16_avx2(w0, w1, qx + tok * 32);
+                            float sc = dw * qs[tok];
+                            acc[r][t] = fmadd256_ps(_mm256_set1_ps(sc), _mm256_cvtepi32_ps(dv), acc[r][t]);
+                            corr[r][t] -= sc * GRP_CORR_Q8_0 * (float)qsum[tok];
+                        }
+#endif
+                    }
+                }
+                for (int r = 0; r < BOOD_GROUP; r++)
+                    for (int t = 0; t < 8; t++)
+                        y[(size_t)(tb + t) * (size_t)nrow + g * BOOD_GROUP + r] =
+                            hsum256(acc[r][t]) + corr[r][t];
+            }
+        }
+    }
+}
+
+static void matmat_q8_0_grouped(const bood_tensor_t *w, const float *x, float *y,
+                                uint32_t ntok, int64_t nrow, int64_t ncol) {
+    uint32_t full = ntok & ~7u;
+    if (full) {
+        int8_t *qx; float *qs; int32_t *qsum; int64_t nb;
+        quantize_act_batch(x, ncol, full, &qx, &qs, &qsum, &nb);
+        matmat_q8_0_grouped_q(w, qx, qs, qsum, nb, y, full, nrow);
+    }
+    if (full < ntok)
+        matmat_q8_0(w, x + (size_t)full * (size_t)ncol,
+                    y + (size_t)full * (size_t)nrow, ntok - full, nrow, ncol);
+}
+#endif /* __AVX2__ */
+
+/* Build the grouped layout for every eligible 2D Q4_0/Q8_0 tensor.
+   Failure (OOM) leaves the tensor unpacked — kernels fall back. */
+void bood_pack_grouped(bood_model_t *m) {
+#if defined(__AVX2__)
+    const char *e = getenv("BOOD_NO_PACK");
+    if (e && atoi(e) != 0) return;
+    if (!m || !m->tensors) return;
+    for (uint32_t ti = 0; ti < m->n_tensors; ti++) {
+        bood_tensor_t *t = &m->tensors[ti];
+        if (t->n_dims != 2) continue; /* 3D expert stacks stay unpacked */
+        if (t->type != BOOD_GGML_Q4_0 && t->type != BOOD_GGML_Q8_0) continue;
+        int64_t ncol = (int64_t)t->dims[0], nrow = (int64_t)t->dims[1];
+        if (ncol % 32 != 0 || nrow % BOOD_GROUP != 0 || nrow < BOOD_GROUP) continue;
+        int64_t nb = ncol / 32, ng = nrow / BOOD_GROUP;
+        int bpb = (t->type == BOOD_GGML_Q4_0) ? 18 : 34;
+        uint8_t *packed = (uint8_t *)malloc((size_t)ng * nb * BOOD_GROUP * bpb);
+        float *psc = NULL;
+        if (t->type == BOOD_GGML_Q4_0)
+            psc = (float *)malloc((size_t)ng * nb * BOOD_GROUP * sizeof(float));
+        if (!packed || (t->type == BOOD_GGML_Q4_0 && !psc)) {
+            free(packed); free(psc);
+            continue;
+        }
+        const uint8_t *W = (const uint8_t *)t->data;
+        for (int64_t g = 0; g < ng; g++) {
+            for (int64_t b = 0; b < nb; b++) {
+                for (int r = 0; r < BOOD_GROUP; r++) {
+                    const uint8_t *src = W + ((size_t)(g * BOOD_GROUP + r) * nb + b) * bpb;
+                    memcpy(packed + (((size_t)g * nb + b) * BOOD_GROUP + r) * bpb,
+                           src, bpb);
+                    if (psc) psc[((size_t)g * nb + b) * BOOD_GROUP + r] = rd_f16(src);
+                }
+            }
+        }
+        t->packed = packed;
+        t->packed_sc = psc;
+    }
+#if defined(__AVX512F__) && defined(__AVX512VNNI__)
+    /* GEMM repack: expand to biased u8, interleave by 16 rows (see
+       bood_tensor_t). Independent of the grouped pack above; OOM or
+       non-eligible shapes leave packed_g NULL (fallback kernels). */
+    for (uint32_t ti = 0; ti < m->n_tensors; ti++) {
+        bood_tensor_t *t = &m->tensors[ti];
+        if (t->n_dims != 2) continue;
+        if (t->type != BOOD_GGML_Q4_0 && t->type != BOOD_GGML_Q8_0) continue;
+        int64_t ncol = (int64_t)t->dims[0], nrow = (int64_t)t->dims[1];
+        if (ncol % 32 != 0 || nrow % 16 != 0 || nrow < 16) continue;
+        int64_t nb = ncol / 32, ng = nrow / 16;
+        int bpb = (t->type == BOOD_GGML_Q4_0) ? 18 : 34;
+        uint8_t *pg = (uint8_t *)malloc((size_t)ng * nb * 512);
+        float *pgs = (float *)malloc((size_t)ng * nb * 16 * sizeof(float));
+        if (!pg || !pgs) { free(pg); free(pgs); continue; }
+        const uint8_t *W = (const uint8_t *)t->data;
+        int isq4 = (t->type == BOOD_GGML_Q4_0);
+        #pragma omp parallel for schedule(static) if(ng >= 64)
+        for (int64_t g = 0; g < ng; g++) {
+            for (int64_t b = 0; b < nb; b++) {
+                float *dstS = pgs + ((size_t)g * nb + b) * 16;
+                uint8_t *dstW = pg + ((size_t)g * nb + b) * 512;
+                for (int r = 0; r < 16; r++) {
+                    const uint8_t *srow = W + ((size_t)(g * 16 + r) * nb + b) * bpb;
+                    dstS[r] = rd_f16(srow);
+                    const uint8_t *qb = srow + 2;
+                    if (isq4) {
+                        /* Q4_0 nibbles: elems 0..15 are the low nibbles
+                           of the 16 bytes, elems 16..31 the high nibbles */
+                        for (int c = 0; c < 8; c++)
+                            for (int j = 0; j < 4; j++) {
+                                int e = c * 4 + j;
+                                dstW[c * 64 + r * 4 + j] = (e < 16)
+                                    ? (uint8_t)(qb[e] & 15)
+                                    : (uint8_t)(qb[e - 16] >> 4);
+                            }
+                    } else {
+                        for (int c = 0; c < 8; c++)
+                            for (int j = 0; j < 4; j++)
+                                dstW[c * 64 + r * 4 + j] = (uint8_t)(qb[c * 4 + j] ^ 0x80);
+                    }
+                }
+            }
+        }
+        t->packed_g = pg;
+        t->packed_gs = pgs;
+    }
+#endif /* __AVX512F__ && __AVX512VNNI__ */
+#else
+    (void)m;
+#endif
+}
+
+#if defined(__AVX512F__) && defined(__AVX512VNNI__)
+/* GEMM kernel over the packed_g layout: 16 weight rows x 8 tokens.
+   One dpbusd512 accumulates 16 rows' dots for one token (lanes = rows,
+   weights biased u8, activations s8); scales apply once per
+   (token, block) as single zmm ops, and the bias correction
+   -C*qs*qsum*dw folds in with the same dw vector via fnmadd.
+   ntok8 multiple of 8, nrow multiple of 16. */
+static void matmat_gemm16_q(const bood_tensor_t *w, const int8_t *qx,
+                            const float *qs, const int32_t *qsum, int64_t nb,
+                            float *y, uint32_t ntok8, int64_t nrow, float corrC) {
+    const uint8_t *W = (const uint8_t *)w->packed_g;
+    const float *S = w->packed_gs;
+    const int32_t *qx32 = (const int32_t *)qx;
+    int64_t ng = nrow / 16;
+    for (uint32_t tb = 0; tb < ntok8; tb += 8) {
+        #pragma omp parallel for schedule(static) if(ng >= 64)
+        for (int64_t g = 0; g < ng; g++) {
+            const uint8_t *wg = W + (size_t)g * nb * 8 * 64;
+            const float *sg = S + (size_t)g * nb * 16;
+            __m512 acc[8];
+            for (int t = 0; t < 8; t++) acc[t] = _mm512_setzero_ps();
+            for (int64_t b = 0; b < nb; b++) {
+                const uint8_t *wb = wg + (size_t)b * 8 * 64;
+                if (b + 1 < nb) {
+                    const uint8_t *wn = wb + 8 * 64;
+                    for (int c = 0; c < 8; c += 2)
+                        _mm_prefetch((const char *)(wn + c * 64), _MM_HINT_T0);
+                }
+                __m512i iacc[8];
+                for (int t = 0; t < 8; t++) iacc[t] = _mm512_setzero_si512();
+                #pragma GCC unroll 8
+                for (int c = 0; c < 8; c++) {
+                    __m512i wc = _mm512_loadu_si512(wb + (size_t)c * 64);
+                    for (int t = 0; t < 8; t++) {
+                        __m512i ab = _mm512_set1_epi32(
+                            qx32[(((size_t)(tb + t) * nb) + b) * 8 + c]);
+                        iacc[t] = _mm512_dpbusd_epi32(iacc[t], wc, ab);
+                    }
+                }
+                __m512 dwv = _mm512_loadu_ps(sg + (size_t)b * 16);
+                for (int t = 0; t < 8; t++) {
+                    size_t tok = (size_t)(tb + t) * (size_t)nb + (size_t)b;
+                    acc[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(iacc[t]),
+                        _mm512_mul_ps(dwv, _mm512_set1_ps(qs[tok])), acc[t]);
+                    acc[t] = _mm512_fnmadd_ps(dwv,
+                        _mm512_set1_ps(corrC * qs[tok] * (float)qsum[tok]), acc[t]);
+                }
+            }
+            for (int t = 0; t < 8; t++)
+                _mm512_storeu_ps(y + (size_t)(tb + t) * (size_t)nrow + (size_t)g * 16,
+                                 acc[t]);
+        }
+    }
+}
+#endif /* __AVX512F__ && __AVX512VNNI__ */
+
 void bood_matmat(const bood_tensor_t *w, const float *x, float *y,
                  uint32_t ntok) {
     if (ntok == 0 || !w || !x || !y) return;
@@ -1982,9 +2821,29 @@ void bood_matmat(const bood_tensor_t *w, const float *x, float *y,
                                  ? ntok - off : (uint32_t)BOOD_PREFILL_CHUNK;
             const float *xc = x + (size_t)off * (size_t)ncol;
             float *yc = y + (size_t)off * (size_t)nrow;
+#if defined(__AVX512F__) && defined(__AVX512VNNI__)
+            if (w->packed_g && chunk >= 8 &&
+                (w->type == BOOD_GGML_Q4_0 || w->type == BOOD_GGML_Q8_0)) {
+                int8_t *aqx; float *aqs; int32_t *aqsum; int64_t anb;
+                quantize_act_batch(xc, ncol, chunk, &aqx, &aqs, &aqsum, &anb);
+                bood_matmat_preq(w, aqx, aqs, aqsum, anb, xc, yc, chunk);
+                continue;
+            }
+#endif
             switch (w->type) {
+#if defined(__AVX2__)
+            case BOOD_GGML_Q8_0:
+                if (w->packed) matmat_q8_0_grouped(w, xc, yc, chunk, nrow, ncol);
+                else matmat_q8_0(w, xc, yc, chunk, nrow, ncol);
+                break;
+            case BOOD_GGML_Q4_0:
+                if (w->packed) matmat_q4_0_grouped(w, xc, yc, chunk, nrow, ncol);
+                else matmat_q4_0(w, xc, yc, chunk, nrow, ncol);
+                break;
+#else
             case BOOD_GGML_Q8_0: matmat_q8_0(w, xc, yc, chunk, nrow, ncol); break;
             case BOOD_GGML_Q4_0: matmat_q4_0(w, xc, yc, chunk, nrow, ncol); break;
+#endif
             case BOOD_GGML_Q4_1: matmat_q4_1(w, xc, yc, chunk, nrow, ncol); break;
             case BOOD_GGML_Q5_0: matmat_q5_0(w, xc, yc, chunk, nrow, ncol); break;
             case BOOD_GGML_Q5_1: matmat_q5_1(w, xc, yc, chunk, nrow, ncol); break;
@@ -2003,6 +2862,71 @@ void bood_matmat(const bood_tensor_t *w, const float *x, float *y,
                     y + (size_t)t * (size_t)nrow);
 }
 
+/* Matmat on pre-quantized activations (bood_quantize_act_batch with
+   this tensor's row length). Uses the grouped kernels when packed;
+   otherwise falls back to bood_matmat (which re-quantizes). */
+void bood_matmat_preq(const bood_tensor_t *w, const int8_t *qx,
+                      const float *qs, const int32_t *qsum, int64_t nb,
+                      const float *x, float *y, uint32_t ntok) {
+    if (!w || !y || ntok == 0) return;
+#if defined(__AVX512F__) && defined(__AVX512VNNI__)
+    {
+        int64_t nrow = (int64_t)w->dims[1];
+        if (w->packed_g && ntok >= 8 && nrow % 16 == 0 &&
+            (w->type == BOOD_GGML_Q4_0 || w->type == BOOD_GGML_Q8_0)) {
+            float corrC = (w->type == BOOD_GGML_Q8_0) ? 128.0f : 8.0f;
+            uint32_t full8 = ntok & ~7u;
+            matmat_gemm16_q(w, qx, qs, qsum, nb, y, full8, nrow, corrC);
+            if (full8 < ntok) {
+                int tail_done = 0;
+#if defined(__AVX2__)
+                if (w->type == BOOD_GGML_Q4_0 && w->packed) {
+                    matmat_q4_0_grouped_q(w, qx + (size_t)full8 * nb * 32,
+                        qs + (size_t)full8 * nb, qsum + (size_t)full8 * nb, nb,
+                        y + (size_t)full8 * (size_t)nrow, ntok - full8, nrow);
+                    tail_done = 1;
+                }
+#endif
+                if (!tail_done)
+                    bood_matmat(w, x + (size_t)full8 * (size_t)(nb * 32),
+                                y + (size_t)full8 * (size_t)nrow, ntok - full8);
+            }
+            return;
+        }
+    }
+#endif
+#if defined(__AVX2__)
+    int64_t nrow = (int64_t)w->dims[1];
+    if (w->packed && w->type == BOOD_GGML_Q4_0) {
+        matmat_q4_0_grouped_q(w, qx, qs, qsum, nb, y, ntok, nrow);
+        return;
+    }
+    if (w->packed && w->type == BOOD_GGML_Q8_0 && (ntok & 7u) == 0) {
+        matmat_q8_0_grouped_q(w, qx, qs, qsum, nb, y, ntok, nrow);
+        return;
+    }
+#endif
+    bood_matmat(w, x, y, ntok);
+}
+
+void bood_matvec_expert(const bood_tensor_t *w, uint32_t expert,
+                        const float *x, float *y) {
+    if (!w || w->n_dims != 3 || expert >= w->dims[2]) return;
+    int bs = bood_ggml_block_size(w->type);
+    int ts = bood_ggml_type_size(w->type);
+    if (bs <= 0 || ts <= 0) return;
+    bood_tensor_t view = *w;
+    size_t row_bytes = (size_t)(w->dims[0] / (uint64_t)bs) * (size_t)ts;
+    view.data = (const uint8_t *)w->data +
+                (size_t)expert * row_bytes * (size_t)w->dims[1];
+    view.n_dims = 2;
+    view.packed = NULL;     /* grouped layout is whole-tensor only */
+    view.packed_sc = NULL;
+    view.packed_g = NULL;
+    view.packed_gs = NULL;
+    bood_matvec(&view, x, y);
+}
+
 void bood_matvec(const bood_tensor_t *w, const float *x, float *y) {
     int64_t ncol = (int64_t)w->dims[0];
     int64_t nrow = (int64_t)w->dims[1];
@@ -2010,10 +2934,20 @@ void bood_matvec(const bood_tensor_t *w, const float *x, float *y) {
        below is the reference every other backend must match. */
     switch (w->type) {
     case BOOD_GGML_Q8_0:
-        if (ncol % 32 == 0) { matvec_q8_0(w, x, y, nrow, ncol); return; }
+        if (ncol % 32 == 0) {
+#if defined(__AVX2__)
+            if (w->packed) { matvec_q8_0_grouped(w, x, y, nrow, ncol); return; }
+#endif
+            matvec_q8_0(w, x, y, nrow, ncol); return;
+        }
         break;
     case BOOD_GGML_Q4_0:
-        if (ncol % 32 == 0) { matvec_q4_0(w, x, y, nrow, ncol); return; }
+        if (ncol % 32 == 0) {
+#if defined(__AVX2__)
+            if (w->packed) { matvec_q4_0_grouped(w, x, y, nrow, ncol); return; }
+#endif
+            matvec_q4_0(w, x, y, nrow, ncol); return;
+        }
         break;
     case BOOD_GGML_Q4_1:
         if (ncol % 32 == 0) { matvec_q4_1(w, x, y, nrow, ncol); return; }

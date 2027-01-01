@@ -31,6 +31,17 @@ enum {
     BOOD_GGML_Q4_K = 12,
     BOOD_GGML_Q5_K = 13,
     BOOD_GGML_Q6_K = 14,
+    /* IQ quants (ggml-common.h layouts). IQ2_M/Q3_M/... "M" files are
+       mixes of these block types (no IQ2_M tensor type exists). */
+    BOOD_GGML_IQ2_XXS = 16,
+    BOOD_GGML_IQ2_XS  = 17,
+    BOOD_GGML_IQ3_XXS = 18,
+    BOOD_GGML_IQ1_S   = 19,
+    BOOD_GGML_IQ4_NL  = 20,
+    BOOD_GGML_IQ3_S   = 21,
+    BOOD_GGML_IQ2_S   = 22,
+    BOOD_GGML_IQ4_XS  = 23,
+    BOOD_GGML_IQ1_M   = 29,
 };
 
 /* ---- strings pointing into the mmap'ed file (not NUL-terminated) ---- */
@@ -63,6 +74,25 @@ typedef struct {
     uint32_t type;     /* ggml type */
     uint64_t offset;   /* from start of tensor data section */
     const void *data;  /* mmap pointer */
+    /* Grouped repack (quant.c, built at load; NULL when not repacked):
+       rows grouped by 4, blocks contiguous across the group so one
+       activation load serves 4 rows. `packed` holds verbatim copies
+       of the type's blocks in grouped order; `packed_sc` (Q4_0 only)
+       holds per-block scales preconverted to fp32 [group][block][4].
+       The mmap `data` stays authoritative for dequant_row (embeddings)
+       and as the fallback for unrepacked shapes/builds. */
+    void  *packed;
+    float *packed_sc;
+    /* GEMM repack (quant.c; AVX512-VNNI builds only, NULL otherwise):
+       weights expanded to biased u8 (Q4_0: nibble value 0..15; Q8_0:
+       raw byte ^ 0x80) and interleaved by 16 rows so one dpbusd512
+       produces 16 rows' partial dots in its lanes. Layout:
+       `packed_g` [16-row group][32-block][4-elem chunk][row][4 bytes];
+       `packed_gs` fp32 scales [group][block][16]. Costs 1 byte/param
+       (vs 0.5 for Q4_0 packed); only built for the matmat path —
+       matvec decode keeps using `packed`. */
+    void  *packed_g;
+    float *packed_gs;
 } bood_tensor_t;
 
 /* ---- per-layer resolved tensors -------------------------------------- */
@@ -70,6 +100,12 @@ typedef struct {
     const bood_tensor_t *attn_norm, *attn_q, *attn_k, *attn_v, *attn_out;
     const bood_tensor_t *attn_q_norm, *attn_k_norm;          /* Qwen3: may be NULL */
     const bood_tensor_t *ffn_norm, *ffn_gate, *ffn_up, *ffn_down;
+    /* MoE (model n_expert > 0): router + stacked expert weights;
+       dense ffn_gate/up/down are NULL then. *_exps are 3D tensors
+       [in, out, n_expert]; the shexp trio (shared expert) is optional. */
+    const bood_tensor_t *ffn_gate_inp;
+    const bood_tensor_t *ffn_gate_exps, *ffn_up_exps, *ffn_down_exps;
+    const bood_tensor_t *ffn_gate_shexp, *ffn_up_shexp, *ffn_down_shexp;
     const bood_tensor_t *q_bias, *k_bias, *v_bias;           /* Qwen2: may be NULL */
 } bood_layer_t;
 
@@ -81,6 +117,8 @@ typedef struct bood_model {
 
     char arch[32];
     uint32_t n_layer, n_embd, n_ff, n_head, n_head_kv, n_ctx;
+    uint32_t n_expert, n_expert_used; /* 0 = dense FFN; n_ff = per-expert ff */
+    float expert_w_scale;             /* router weight scale (default 1) */
     uint32_t head_dim;   /* n_embd / n_head */
     uint32_t rope_dim;   /* <= head_dim, usually == head_dim */
     uint32_t vocab_size;
@@ -135,9 +173,26 @@ void bood_matvec(const bood_tensor_t *w, const float *x, float *y);
 #define BOOD_PREFILL_CHUNK 32
 void bood_matmat(const bood_tensor_t *w, const float *x, float *y,
                  uint32_t ntok);
+/* Quantize [ntok][n] activations into thread-local scratch (valid
+   until the next call on this thread); pair with bood_matmat_preq
+   to share one quantization across several matmats (q/k/v, gate/up). */
+int8_t *bood_quantize_act_batch(const float *x, int64_t n, uint32_t ntok,
+                                float **qs_out, int32_t **qsum_out,
+                                int64_t *nb_out);
+/* Matmat on pre-quantized activations; falls back to bood_matmat
+   (re-quantizing) when the tensor has no grouped layout. */
+void bood_matmat_preq(const bood_tensor_t *w, const int8_t *qx,
+                      const float *qs, const int32_t *qsum, int64_t nb,
+                      const float *x, float *y, uint32_t ntok);
 /* Dequantize one row (used for embeddings). */
 void bood_dequant_row(const bood_tensor_t *w, uint64_t row,
                       float *out, uint64_t ncol);
+/* Load-time grouped repack of Q4_0/Q8_0 2D tensors (quant.c).
+   No-op without AVX2 or when BOOD_NO_PACK=1. Called by the loader. */
+void bood_pack_grouped(bood_model_t *m);
+/* Matvec against one expert slab of a 3D [in, out, n_expert] tensor. */
+void bood_matvec_expert(const bood_tensor_t *w, uint32_t expert,
+                        const float *x, float *y);
 float bood_fp16_to_f32(uint16_t h);
 int   bood_ggml_block_size(uint32_t type);
 int   bood_ggml_type_size(uint32_t type);
@@ -161,14 +216,46 @@ enum { BOOD_ROPE_AUTO = -1,       /* resolve by arch (see engine.c)   */
        BOOD_ROPE_INTERLEAVED = 0, /* llama GGUF (weights are permuted) */
        BOOD_ROPE_NEOX        = 1  /* qwen2/qwen3 GGUF (rotate_half)    */ };
 
+/* ---- engine profiling (Phase 0 instrumentation, env BOOD_PROFILE) ---- */
+enum {
+    BOOD_P_TOTAL = 0,  /* wall time inside eval_token/eval_prompt       */
+    BOOD_P_MATMUL,     /* bood_matvec / bood_matmat calls (incl. act quant) */
+    BOOD_P_ATTN,       /* attention core: scores + softmax + weighted V   */
+    BOOD_P_NORM,       /* rmsnorm (embedding-wide)                        */
+    BOOD_P_ROPE,       /* RoPE cos/sin cache build + rope_apply           */
+    BOOD_P_EMBD,       /* token embedding dequantization                  */
+    BOOD_P_GLUE,       /* biases, qk-norms, KV memcpy, silu, residuals    */
+    BOOD_P_NCAT
+};
+
 typedef struct bood_session {
     bood_model_t *model;
     uint32_t n_ctx;            /* KV capacity for this session */
     int      n_threads;
     int      rope_mode;
+    /* Phase-0 timers: enabled when BOOD_PROFILE=1 at session creation.
+       ns[] accumulates CLOCK_MONOTONIC nanoseconds per category. */
+    struct {
+        int      on;
+        double   ns[BOOD_P_NCAT];
+        uint64_t token_calls;  /* decode tokens timed */
+        uint64_t prompt_calls; /* prefill calls timed */
+    } prof;
 
-    float *kv_k; /* [n_layer][n_ctx][n_kv_dim] */
+    /* KV cache, head-major: [n_layer][n_head_kv][n_ctx][head_dim] so
+       each head's K/V stream is contiguous (the old [pos][kv_dim]
+       layout made attention gather strided head slices). Exactly one
+       representation is allocated, selected by kv_quant:
+         0 = F32 in kv_k/kv_v (above)
+         8 = per-(layer,head,pos) symmetric Q8_0 in kv_kq/kv_vq with
+             fp32 scales kv_ks/kv_vs; reads dequantize into k_deq/v_deq.
+       kv_quant is chosen at session creation (BOOD_KV_Q8=1). */
+    float *kv_k; /* [n_layer][n_ctx][n_kv_dim] elements, head-major order */
     float *kv_v;
+    int      kv_quant; /* 0 = F32, 8 = Q8_0 KV */
+    int8_t  *kv_kq, *kv_vq;
+    float   *kv_ks, *kv_vs;
+    float   *k_deq, *v_deq; /* [head_dim] dequant scratch */
     /* scratch (no allocation in the decode loop) */
     float *x, *x_norm, *q, *k, *v, *attn, *attn_scores;
     float *ff_gate, *ff_up, *ff_mid, *logits;
@@ -185,6 +272,13 @@ typedef struct bood_session {
        across every head and layer at that position. */
     float *rope_inv_freq; /* [rope_dim/2] */
     float *rope_cos, *rope_sin; /* [batch_cap][rope_dim/2] */
+    float *blogits; /* [batch_cap][vocab] lazy scratch for batched-logits eval */
+    /* MoE scratch (allocated only when n_expert > 0) */
+    float   *moe_logits; /* [n_expert] router logits, probs in place after route */
+    float   *moe_w;      /* [n_expert_used] renormalized top-k weights */
+    int32_t *moe_idx;    /* [n_expert_used] selected experts */
+    float   *moe_tmp;    /* [n_embd] per-expert output scratch */
+    uint64_t spec_stats[3]; /* lookup speculation counters (engine.c) */
 } bood_session_t;
 
 bood_session_t *bood_session_new(bood_model_t *m, uint32_t n_ctx,
@@ -203,6 +297,13 @@ int bood_eval_token(bood_session_t *s, int32_t token, uint32_t pos,
 int bood_eval_prompt(bood_session_t *s, const int32_t *tokens,
                      uint32_t n_tokens, uint32_t pos0,
                      const float **logits_out);
+/* Phase-0 profile helpers (engine.c / quant.c). bood_prof_dump prints
+   the per-category split plus activation-quantization time (which runs
+   serially on the calling thread inside every matvec/matmat). */
+void bood_prof_reset(bood_session_t *s);
+void bood_prof_dump(const bood_session_t *s);
+void bood_quant_prof(double *act_s, double *batch_s,
+                     uint64_t *act_calls, uint64_t *batch_calls);
 
 /* ---- sampler ------------------------------------------------------------ */
 typedef struct {
@@ -217,6 +318,20 @@ uint32_t bood_sample(const float *logits, uint32_t vocab,
                      const bood_sample_params_t *p,
                      const int32_t *history, uint32_t hist_n,
                      uint64_t *rng_state);
+/* Greedy lookup (ngram) speculative generation: drafts are proposed
+   from earlier occurrences of the recent token suffix in the prompt +
+   generated history and verified with one batched eval per round.
+   With temp != 0 this falls back to plain one-token decoding (draft
+   verification here is greedy-only). Generated ids go to out_tokens
+   (capacity max_new); stats (may be NULL) receives
+   [rounds, drafted_tokens, accepted_tokens]. *prefill_s/*decode_s
+   (may be NULL) split prompt eval vs generation time. Returns the
+   generated count or -1 on error. */
+int bood_generate_spec(bood_session_t *s, const int32_t *prompt,
+                       uint32_t n_prompt, int max_new,
+                       const bood_sample_params_t *sp, uint64_t *rng,
+                       int draft_max, int32_t *out_tokens,
+                       uint64_t *stats, double *prefill_s, double *decode_s);
 
 /* ---- FFI-friendly API (blood_api.c) ------------------------------------- */
 /* Deliberately boring C ABI for Blood (and any other FFI) front-ends:
