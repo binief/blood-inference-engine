@@ -469,7 +469,7 @@ static void kv_store_v(bood_session_t *s, uint32_t il, uint32_t kvh, uint32_t po
         dst[i] = (int8_t)v;
     }
 }
-static const float *kv_load_k(const bood_session_t *s, uint32_t il, uint32_t kvh,
+static inline const float *kv_load_k(const bood_session_t *s, uint32_t il, uint32_t kvh,
                               uint32_t pos) {
     bood_model_t *m = s->model;
     if (s->kv_quant != 8) return s->kv_k + kv_slice_off(m, s, il, kvh, pos);
@@ -478,7 +478,7 @@ static const float *kv_load_k(const bood_session_t *s, uint32_t il, uint32_t kvh
     for (uint32_t i = 0; i < m->head_dim; i++) s->k_deq[i] = (float)src[i] * scale;
     return s->k_deq;
 }
-static const float *kv_load_v(const bood_session_t *s, uint32_t il, uint32_t kvh,
+static inline const float *kv_load_v(const bood_session_t *s, uint32_t il, uint32_t kvh,
                               uint32_t pos) {
     bood_model_t *m = s->model;
     if (s->kv_quant != 8) return s->kv_v + kv_slice_off(m, s, il, kvh, pos);
@@ -552,26 +552,45 @@ int bood_eval_token(bood_session_t *s, int32_t token, uint32_t pos,
 
         memset(s->attn, 0, (size_t)q_dim * sizeof(float));
         float scale = 1.0f / sqrtf((float)head_dim);
-        for (uint32_t h = 0; h < m->n_head; h++) {
-            uint32_t kvh = h / group;
-            const float *qh = s->q + h * head_dim;
-            float *scores = s->attn_scores;
-            float mx = -INFINITY;
-            for (uint32_t t = 0; t <= pos; t++) {
-                const float *kt = kv_load_k(s, il, kvh, t);
-                float d = dot_f32(qh, kt, head_dim) * scale;
-                scores[t] = d;
-                if (d > mx) mx = d;
+        {
+            /* Heads are independent given the KV cache: spread them
+               over threads at long contexts (per-thread score buffers;
+               Q8-KV stays serial — shared dequant scratch). */
+            int nthreads = 1;
+#if defined(_OPENMP)
+            nthreads = omp_get_max_threads();
+#endif
+            float *scores_all = (float *)malloc(
+                (size_t)nthreads * s->n_ctx * sizeof(float));
+            #pragma omp parallel if(pos >= 128 && s->kv_quant != 8 && scores_all)
+            {
+                float *scores = scores_all ? scores_all : s->attn_scores;
+#if defined(_OPENMP)
+                if (scores_all) scores += (size_t)omp_get_thread_num() * s->n_ctx;
+#endif
+                #pragma omp for schedule(static)
+                for (uint32_t h = 0; h < m->n_head; h++) {
+                    uint32_t kvh = h / group;
+                    const float *qh = s->q + h * head_dim;
+                    float mx = -INFINITY;
+                    for (uint32_t t = 0; t <= pos; t++) {
+                        const float *kt = kv_load_k(s, il, kvh, t);
+                        float d = dot_f32(qh, kt, head_dim) * scale;
+                        scores[t] = d;
+                        if (d > mx) mx = d;
+                    }
+                    float sum = softmax_exp(scores, mx, pos + 1);
+                    float inv = 1.0f / sum;
+                    float *oh = s->attn + h * head_dim;
+                    for (uint32_t t = 0; t <= pos; t++) {
+                        float p = scores[t] * inv;
+                        if (p == 0.0f) continue;
+                        const float *vt = kv_load_v(s, il, kvh, t);
+                        axpy_f32(oh, p, vt, head_dim);
+                    }
+                }
             }
-            float sum = softmax_exp(scores, mx, pos + 1);
-            float inv = 1.0f / sum;
-            float *oh = s->attn + h * head_dim;
-            for (uint32_t t = 0; t <= pos; t++) {
-                float p = scores[t] * inv;
-                if (p == 0.0f) continue;
-                const float *vt = kv_load_v(s, il, kvh, t);
-                axpy_f32(oh, p, vt, head_dim);
-            }
+            free(scores_all);
         }
 
         PROF_REC(s, BOOD_P_ATTN); /* KV memcpy + scores/softmax/axpy above */
