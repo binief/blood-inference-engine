@@ -363,6 +363,37 @@ layout is the shared foundation for R3's GEMM and R7's expert kernels, so
 it precedes both. R4/R5 are independent of the layout work and can slot
 around it. R6–R8 broaden capability without blocking the speed objective.
 
+## Status addendum (2027-01-01 session)
+
+Phases 0–4 implemented (see git log: profiling timers, grouped repack,
+head-major KV + Q8 KV + lookup speculation, prompt cache gate met
+10.2×, MoE, IQ quants). Perf work since then, same synthetic fixture,
+2 threads (sandbox host contention drifts ±15–20% between runs, so
+ranges — llama pp768 282.75 / tg128 62.18 from the baseline session
+are not directly comparable to a single quiet-host run):
+
+- Activation-quantization dedup (one quantize serves q/k/v and
+  gate/up) + parallel act-quant: pp768 82.5 → ~100 tok/s.
+- AVX512 lane-per-row GEMM repack (`packed_g`): weights expanded to
+  biased u8, interleaved by 16 rows; one dpbusd512 yields 16 rows'
+  partials, scales applied once per (token, block). pp768 → ~167.
+  Correct vs python ground truth at 8–100-token prompts (the >=8-token
+  path that `tools/reference.py`'s default 5-token prompt missed).
+- Prefill attention: 4-query blocking + parallel over (head x block):
+  attn 1749 ms → ~715 ms at pp768; pp768 → ~240–250 tok/s quiet-host.
+- Decode: grouped-matvec batch prefetch (tg128 ~54.5 → ~60 in-session),
+  decode attention parallel over heads, KV loaders force-inlined.
+  Decode @ctx256 ≈ 56 tok/s, @ctx~4000 ≈ 29.5 (Phase-3 "within 15%"
+  gate NOT met; needs an efficient Q8-KV decode dot — Q8 KV as-is
+  dequantizes per dot and is slower).
+- Dead ends reconfirmed: 512-bit FMA attention (throttles, slower),
+  8-query attention blocking (register spills), zmm dpbusd tiles
+  without lane-per-row amortization, prefetch distance >1 batch.
+
+Open perf gates vs llama.cpp baseline: pp768 (282.75) and tg128
+(62.18) within ~10–20% on this noisy box; Phase-3 long-ctx decode
+ratio is the largest remaining gap.
+
 ## Appendix A — Verified vs hypothesis ledger
 
 | Claim | Grade | Basis |
