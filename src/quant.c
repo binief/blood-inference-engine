@@ -2683,10 +2683,114 @@ void bood_pack_grouped(bood_model_t *m) {
         t->packed = packed;
         t->packed_sc = psc;
     }
+#if defined(__AVX512F__) && defined(__AVX512VNNI__)
+    /* GEMM repack: expand to biased u8, interleave by 16 rows (see
+       bood_tensor_t). Independent of the grouped pack above; OOM or
+       non-eligible shapes leave packed_g NULL (fallback kernels). */
+    for (uint32_t ti = 0; ti < m->n_tensors; ti++) {
+        bood_tensor_t *t = &m->tensors[ti];
+        if (t->n_dims != 2) continue;
+        if (t->type != BOOD_GGML_Q4_0 && t->type != BOOD_GGML_Q8_0) continue;
+        int64_t ncol = (int64_t)t->dims[0], nrow = (int64_t)t->dims[1];
+        if (ncol % 32 != 0 || nrow % 16 != 0 || nrow < 16) continue;
+        int64_t nb = ncol / 32, ng = nrow / 16;
+        int bpb = (t->type == BOOD_GGML_Q4_0) ? 18 : 34;
+        uint8_t *pg = (uint8_t *)malloc((size_t)ng * nb * 512);
+        float *pgs = (float *)malloc((size_t)ng * nb * 16 * sizeof(float));
+        if (!pg || !pgs) { free(pg); free(pgs); continue; }
+        const uint8_t *W = (const uint8_t *)t->data;
+        int isq4 = (t->type == BOOD_GGML_Q4_0);
+        #pragma omp parallel for schedule(static) if(ng >= 64)
+        for (int64_t g = 0; g < ng; g++) {
+            for (int64_t b = 0; b < nb; b++) {
+                float *dstS = pgs + ((size_t)g * nb + b) * 16;
+                uint8_t *dstW = pg + ((size_t)g * nb + b) * 512;
+                for (int r = 0; r < 16; r++) {
+                    const uint8_t *srow = W + ((size_t)(g * 16 + r) * nb + b) * bpb;
+                    dstS[r] = rd_f16(srow);
+                    const uint8_t *qb = srow + 2;
+                    if (isq4) {
+                        /* Q4_0 nibbles: elems 0..15 are the low nibbles
+                           of the 16 bytes, elems 16..31 the high nibbles */
+                        for (int c = 0; c < 8; c++)
+                            for (int j = 0; j < 4; j++) {
+                                int e = c * 4 + j;
+                                dstW[c * 64 + r * 4 + j] = (e < 16)
+                                    ? (uint8_t)(qb[e] & 15)
+                                    : (uint8_t)(qb[e - 16] >> 4);
+                            }
+                    } else {
+                        for (int c = 0; c < 8; c++)
+                            for (int j = 0; j < 4; j++)
+                                dstW[c * 64 + r * 4 + j] = (uint8_t)(qb[c * 4 + j] ^ 0x80);
+                    }
+                }
+            }
+        }
+        t->packed_g = pg;
+        t->packed_gs = pgs;
+    }
+#endif /* __AVX512F__ && __AVX512VNNI__ */
 #else
     (void)m;
 #endif
 }
+
+#if defined(__AVX512F__) && defined(__AVX512VNNI__)
+/* GEMM kernel over the packed_g layout: 16 weight rows x 8 tokens.
+   One dpbusd512 accumulates 16 rows' dots for one token (lanes = rows,
+   weights biased u8, activations s8); scales apply once per
+   (token, block) as single zmm ops, and the bias correction
+   -C*qs*qsum*dw folds in with the same dw vector via fnmadd.
+   ntok8 multiple of 8, nrow multiple of 16. */
+static void matmat_gemm16_q(const bood_tensor_t *w, const int8_t *qx,
+                            const float *qs, const int32_t *qsum, int64_t nb,
+                            float *y, uint32_t ntok8, int64_t nrow, float corrC) {
+    const uint8_t *W = (const uint8_t *)w->packed_g;
+    const float *S = w->packed_gs;
+    const int32_t *qx32 = (const int32_t *)qx;
+    int64_t ng = nrow / 16;
+    for (uint32_t tb = 0; tb < ntok8; tb += 8) {
+        #pragma omp parallel for schedule(static) if(ng >= 64)
+        for (int64_t g = 0; g < ng; g++) {
+            const uint8_t *wg = W + (size_t)g * nb * 8 * 64;
+            const float *sg = S + (size_t)g * nb * 16;
+            __m512 acc[8];
+            for (int t = 0; t < 8; t++) acc[t] = _mm512_setzero_ps();
+            for (int64_t b = 0; b < nb; b++) {
+                const uint8_t *wb = wg + (size_t)b * 8 * 64;
+                if (b + 1 < nb) {
+                    const uint8_t *wn = wb + 8 * 64;
+                    for (int c = 0; c < 8; c += 2)
+                        _mm_prefetch((const char *)(wn + c * 64), _MM_HINT_T0);
+                }
+                __m512i iacc[8];
+                for (int t = 0; t < 8; t++) iacc[t] = _mm512_setzero_si512();
+                #pragma GCC unroll 8
+                for (int c = 0; c < 8; c++) {
+                    __m512i wc = _mm512_loadu_si512(wb + (size_t)c * 64);
+                    for (int t = 0; t < 8; t++) {
+                        __m512i ab = _mm512_set1_epi32(
+                            qx32[(((size_t)(tb + t) * nb) + b) * 8 + c]);
+                        iacc[t] = _mm512_dpbusd_epi32(iacc[t], wc, ab);
+                    }
+                }
+                __m512 dwv = _mm512_loadu_ps(sg + (size_t)b * 16);
+                for (int t = 0; t < 8; t++) {
+                    size_t tok = (size_t)(tb + t) * (size_t)nb + (size_t)b;
+                    acc[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(iacc[t]),
+                        _mm512_mul_ps(dwv, _mm512_set1_ps(qs[tok])), acc[t]);
+                    acc[t] = _mm512_fnmadd_ps(dwv,
+                        _mm512_set1_ps(corrC * qs[tok] * (float)qsum[tok]), acc[t]);
+                }
+            }
+            for (int t = 0; t < 8; t++)
+                _mm512_storeu_ps(y + (size_t)(tb + t) * (size_t)nrow + (size_t)g * 16,
+                                 acc[t]);
+        }
+    }
+}
+#endif /* __AVX512F__ && __AVX512VNNI__ */
 
 void bood_matmat(const bood_tensor_t *w, const float *x, float *y,
                  uint32_t ntok) {
@@ -2709,6 +2813,15 @@ void bood_matmat(const bood_tensor_t *w, const float *x, float *y,
                                  ? ntok - off : (uint32_t)BOOD_PREFILL_CHUNK;
             const float *xc = x + (size_t)off * (size_t)ncol;
             float *yc = y + (size_t)off * (size_t)nrow;
+#if defined(__AVX512F__) && defined(__AVX512VNNI__)
+            if (w->packed_g && chunk >= 8 &&
+                (w->type == BOOD_GGML_Q4_0 || w->type == BOOD_GGML_Q8_0)) {
+                int8_t *aqx; float *aqs; int32_t *aqsum; int64_t anb;
+                quantize_act_batch(xc, ncol, chunk, &aqx, &aqs, &aqsum, &anb);
+                bood_matmat_preq(w, aqx, aqs, aqsum, anb, xc, yc, chunk);
+                continue;
+            }
+#endif
             switch (w->type) {
 #if defined(__AVX2__)
             case BOOD_GGML_Q8_0:
@@ -2748,6 +2861,32 @@ void bood_matmat_preq(const bood_tensor_t *w, const int8_t *qx,
                       const float *qs, const int32_t *qsum, int64_t nb,
                       const float *x, float *y, uint32_t ntok) {
     if (!w || !y || ntok == 0) return;
+#if defined(__AVX512F__) && defined(__AVX512VNNI__)
+    {
+        int64_t nrow = (int64_t)w->dims[1];
+        if (w->packed_g && ntok >= 8 && nrow % 16 == 0 &&
+            (w->type == BOOD_GGML_Q4_0 || w->type == BOOD_GGML_Q8_0)) {
+            float corrC = (w->type == BOOD_GGML_Q8_0) ? 128.0f : 8.0f;
+            uint32_t full8 = ntok & ~7u;
+            matmat_gemm16_q(w, qx, qs, qsum, nb, y, full8, nrow, corrC);
+            if (full8 < ntok) {
+                int tail_done = 0;
+#if defined(__AVX2__)
+                if (w->type == BOOD_GGML_Q4_0 && w->packed) {
+                    matmat_q4_0_grouped_q(w, qx + (size_t)full8 * nb * 32,
+                        qs + (size_t)full8 * nb, qsum + (size_t)full8 * nb, nb,
+                        y + (size_t)full8 * (size_t)nrow, ntok - full8, nrow);
+                    tail_done = 1;
+                }
+#endif
+                if (!tail_done)
+                    bood_matmat(w, x + (size_t)full8 * (size_t)(nb * 32),
+                                y + (size_t)full8 * (size_t)nrow, ntok - full8);
+            }
+            return;
+        }
+    }
+#endif
 #if defined(__AVX2__)
     int64_t nrow = (int64_t)w->dims[1];
     if (w->packed && w->type == BOOD_GGML_Q4_0) {
@@ -2775,6 +2914,8 @@ void bood_matvec_expert(const bood_tensor_t *w, uint32_t expert,
     view.n_dims = 2;
     view.packed = NULL;     /* grouped layout is whole-tensor only */
     view.packed_sc = NULL;
+    view.packed_g = NULL;
+    view.packed_gs = NULL;
     bood_matvec(&view, x, y);
 }
 

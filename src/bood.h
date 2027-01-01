@@ -83,6 +83,16 @@ typedef struct {
        and as the fallback for unrepacked shapes/builds. */
     void  *packed;
     float *packed_sc;
+    /* GEMM repack (quant.c; AVX512-VNNI builds only, NULL otherwise):
+       weights expanded to biased u8 (Q4_0: nibble value 0..15; Q8_0:
+       raw byte ^ 0x80) and interleaved by 16 rows so one dpbusd512
+       produces 16 rows' partial dots in its lanes. Layout:
+       `packed_g` [16-row group][32-block][4-elem chunk][row][4 bytes];
+       `packed_gs` fp32 scales [group][block][16]. Costs 1 byte/param
+       (vs 0.5 for Q4_0 packed); only built for the matmat path —
+       matvec decode keeps using `packed`. */
+    void  *packed_g;
+    float *packed_gs;
 } bood_tensor_t;
 
 /* ---- per-layer resolved tensors -------------------------------------- */

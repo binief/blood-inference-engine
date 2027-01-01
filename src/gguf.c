@@ -419,6 +419,8 @@ fail:
         for (uint32_t i = 0; i < m->n_tensors; i++) {
             free(m->tensors[i].packed);
             free(m->tensors[i].packed_sc);
+            free(m->tensors[i].packed_g);
+            free(m->tensors[i].packed_gs);
         }
         free(m->tensors);
         free(m->layers);
@@ -439,6 +441,8 @@ void bood_model_free(bood_model_t *m) {
     for (uint32_t i = 0; i < m->n_tensors; i++) {
         free(m->tensors[i].packed);
         free(m->tensors[i].packed_sc);
+        free(m->tensors[i].packed_g);
+        free(m->tensors[i].packed_gs);
     }
     free(m->tensors);
     free(m->layers);
