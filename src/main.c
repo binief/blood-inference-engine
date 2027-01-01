@@ -47,7 +47,7 @@ static void usage(const char *argv0) {
         "  %s tokens -m MODEL.gguf -p \"TEXT\"\n"
         "  %s info  -m MODEL.gguf\n"
         "Options:\n"
-        "  -m, --model PATH        GGUF model (Q4_0/Q8_0 build recommended)\n"
+        "  -m, --model PATH        GGUF model (F32/F16/Q4_0/Q8_0/Q2_K..Q6_K)\n"
         "  -p, --prompt TEXT       prompt text\n"
         "      --prompt-tokens IDS comma-separated token ids (debug/testing)\n"
         "  -n, --predict N         tokens to generate (default 128)\n"

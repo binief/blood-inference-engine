@@ -74,7 +74,8 @@ curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 ## Features
 
 - **GGUF loader** (v2/v3): metadata, tensor directory, `mmap` zero-copy
-  weights; types **F32, F16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0**.
+  weights; types **F32, F16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K,
+  Q4_K, Q5_K, Q6_K** (mixed-type files such as Q4_K_M work per-tensor).
 - **Architecture**: llama-arch family — Llama 2/3, Qwen2, Qwen3
   (incl. Qwen2 biases and Qwen3 q/k-norms), GQA, tied or separate
   output embeddings, RMSNorm, SwiGLU, RoPE (per-arch auto-selected:
@@ -93,24 +94,37 @@ curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 - **Sampler**: greedy / temperature / top-k / top-p / repeat-penalty
   (bounded candidate heap — no 150k sort per token).
 - **Server**: `GET /health`, `POST /v1/completions`,
-  `POST /v1/chat/completions` (ChatML), OpenAI-shaped JSON.
+  `POST /v1/chat/completions` (ChatML, full message history),
+  OpenAI-shaped JSON + **SSE streaming** (`stream:true` → per-token
+  `chat.completion.chunk`/`text_completion.chunk` events ending with
+  `[DONE]`; client disconnect aborts generation).
 - **Blood-ready ABI**: `bood_open / bood_generate / bood_model_info /
   bood_close` in `libbood.so` (see `src/bood.h`), tested via ctypes.
 
 ## Limitations (v1, honest list)
 
-- **No K-quants yet** (Q4_K/Q6_K…): the loader fails with a clear
-  message. Use a Q4_0/Q8_0/F16 GGUF build of your model meanwhile.
-- **Prefill is batched for Q4_0/Q8_0** (32-token matmat chunks,
-  ~1.9× measured); F32/F16/Q4_1/Q5_* fall back to per-token matvecs
-  inside `bood_matmat`. Still well short of llama.cpp's pp128 —
-  token-vectorized matmat kernels are future work.
-- **Server is single-flight**: one generation at a time (no continuous
-  batching), `stream:true` gets a complete JSON body, chat history is
-  flattened to system + last user message.
-- **Pre-tokenizer is an approximation** of the Qwen2/GPT-4 regex:
-  token boundaries can differ on exotic inputs (token ids are still
-  valid model tokens).
+- **K-quant kernels are v1**: Q4_K has a full integer-dot kernel
+  (AVX2/VNNI, decode ≈ Q4_0 on same-size synthetic models); Q5_K/Q6_K
+  extract values (SIMD extraction) then use AVX2 dots (~70–80% of
+  Q4_0 speed synthetic); Q2_K/Q3_K use the scalar dequantizing
+  matvec. Q4_1/Q5_0/Q5_1 have integer kernels too. IQ-quants are not
+  supported (loader errors clearly).
+- **Prefill is batched for Q8_0/Q4_0/Q4_1/Q5_0/Q5_1/Q4_K/Q5_K/Q6_K**
+  (32-token matmat chunks, ~1.9× measured on Q4_0); F32/F16/Q2_K/Q3_K
+  fall back to per-token matvecs inside `bood_matmat`. Still well
+  short of llama.cpp's pp128 — token-vectorized matmat kernels are
+  future work.
+- **Server is single-flight**: one generation at a time (requests
+  queue on the accept loop; no continuous batching yet). Streaming
+  and multi-turn chat work, but there is no per-session KV reuse —
+  each request re-evaluates its prompt (clients resend history, so
+  this is just a speed cost on long histories).
+- **Pre-tokenizer matches the Qwen2/GPT-4 regex** (all alternatives,
+  verified chunk-for-chunk against a reference implementation;
+  `BOOD_DEBUG_PRETOK=1` prints the splits). Remaining approximation:
+  Unicode `\p{L}`/`\p{N}` categories (non-ASCII digits/punctuation
+  classify as letters), so exotic scripts may split differently —
+  token ids are still valid model tokens.
 - **No GPU yet**: CPU backend ships; CUDA/Vulkan designs + reference
   kernels are in [`gpu/`](gpu/README.md), blocked on hardware.
 - **Blood wrapper is a skeleton** (adaptation to your Blood version's
@@ -135,6 +149,9 @@ python3 tools/reference.py /tmp/tiny-q4_0.gguf --bood ./bood --tol 0.05
 
 Measured: F32 max|diff| **7.5e-07** (cosine 1.0); Q8_0/Q4_0 cosine
 0.99985 (residual = int8 activation quantization, by design).
+`make test` also covers Q2_K..Q6_K tiny models (256-aligned dims);
+K matmat output is bit-identical to K matvec, and the Python K
+dequantizers match gguf-py's exactly.
 The batched-prefill path is covered by the same tests at prompt
 lengths 1/31/32/33/64/100 (chunk boundaries), both RoPE modes, the
 portable (scalar) and AVX2-only builds, and ASan/UBSan runs; on the
@@ -152,15 +169,20 @@ are coherent (see TL;DR commands).
 2. ~~**AVX-512-VNNI dot products**~~ — **done** (`vpdpbusd` for
    Q8_0/Q4_0, exact-integer correction; decode gain small on this
    bandwidth-bound box, prefill gain part of the 1.9×).
-3. **Q4_K/Q6_K kernels** (ggml K-quant layouts) — unlocks the most
-   commonly published GGUF builds. Next up.
-4. **Fused ops**: RMSNorm+matvec epilogues, flash-decoding attention;
-   persistent thread pool instead of per-matvec OpenMP forks.
-   (RoPE frequencies/cos-sin caching already done.)
+3. ~~**Q4_K/Q6_K kernels**~~ — **done** (all of Q2_K..Q6_K; Q4_K_M
+   mixed files included). Verified against gguf-py's dequantizers
+   (exact match on generated files) in addition to `make test`.
+4. **Fused ops**: RMSNorm+matvec epilogues, flash-decoding attention.
+   (RoPE frequencies/cos-sin caching already done. Persistent thread
+   pool measured 2027-01: no headroom — libgomp spin-wait already
+   hides fork cost; `OMP_WAIT_POLICY=PASSIVE` costs ~45% decode
+   (82 vs 144 tok/s synthetic) from worker wake-up latency, so
+   spin-waiting is what we want. Revisit only at many-thread counts.)
 5. **GPU backends**: CUDA first (design + reference kernels in
    [`gpu/`](gpu/README.md)), then Vulkan; `--gpu-layers` hybrid split.
 6. **Blood front-end** completion (CLI/server in Blood over the C ABI),
-   then server streaming + continuous batching, KV-cache quantization,
+   then server continuous batching (streaming + multi-turn chat
+   already done), KV-cache quantization,
    speculative decoding.
 
 ## Layout

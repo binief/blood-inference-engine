@@ -5,14 +5,16 @@
  *   POST /v1/chat/completions    -> {messages:[...], max_tokens...}
  *
  * v1 limitations (see README roadmap): one generation at a time
- * (requests queue on the accept loop — no continuous batching yet),
- * stream=true is answered with a single complete JSON body, and chat
- * history is flattened to system + last user message with ChatML.
+ * (requests queue on the accept loop — no continuous batching yet).
+ * stream=true is supported as SSE (text/event-stream chunks, proper
+ * UTF-8-safe deltas, [DONE] terminator). Chat prompts are built from
+ * the full message history as ChatML.
  */
 #include "bood.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
+#include <netinet/tcp.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,13 +22,18 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-static void send_all(int fd, const char *buf, size_t len) {
+static int send_all_rc(int fd, const char *buf, size_t len) {
     size_t off = 0;
     while (off < len) {
         ssize_t n = send(fd, buf + off, len - off, 0);
-        if (n <= 0) return;
+        if (n <= 0) return -1;
         off += (size_t)n;
     }
+    return 0;
+}
+
+static void send_all(int fd, const char *buf, size_t len) {
+    (void)send_all_rc(fd, buf, len);
 }
 
 static void respond_json(int fd, int status, const char *body) {
@@ -65,11 +72,28 @@ static void respond_error(int fd, int status, const char *msg) {
     respond_json(fd, status, body);
 }
 
-/* JSON string escaping into buf (returns bytes written) */
+/* JSON string escaping into buf (returns bytes written). Byte-level
+   tokenizers can emit partial/invalid UTF-8 sequences; JSON strings
+   must be valid Unicode, so invalid bytes become U+FFFD. */
 static size_t json_escape_into(const char *s, size_t len, char *out, size_t cap) {
-    size_t o = 0;
-    for (size_t i = 0; i < len && o + 7 < cap; i++) {
+    size_t o = 0, i = 0;
+    while (i < len && o + 7 < cap) {
         unsigned char c = (unsigned char)s[i];
+        if (c >= 0x80) { /* validate a multi-byte UTF-8 sequence */
+            size_t need = (c & 0xe0) == 0xc0 ? 2 : (c & 0xf0) == 0xe0 ? 3
+                        : (c & 0xf8) == 0xf0 ? 4 : 0;
+            bool ok = need > 0 && i + need <= len;
+            for (size_t k = 1; ok && k < need; k++)
+                ok = (((unsigned char)s[i + k]) & 0xc0) == 0x80;
+            if (ok) {
+                memcpy(out + o, s + i, need);
+                o += need; i += need;
+            } else {
+                o += (size_t)snprintf(out + o, cap - o, "\\ufffd");
+                i++;
+            }
+            continue;
+        }
         switch (c) {
         case '"': out[o++] = '\\'; out[o++] = '"'; break;
         case '\\': out[o++] = '\\'; out[o++] = '\\'; break;
@@ -80,6 +104,7 @@ static size_t json_escape_into(const char *s, size_t len, char *out, size_t cap)
             if (c < 0x20) o += (size_t)snprintf(out + o, cap - o, "\\u%04x", c);
             else out[o++] = (char)c;
         }
+        i++;
     }
     out[o] = '\0';
     return o;
@@ -166,41 +191,102 @@ static bool json_number_field(const char *body, const char *key, double *out) {
     return true;
 }
 
-/* Extract chat prompt: system (optional) + last user content, ChatML. */
+/* true if body has "key" : true (simple scan, same heuristic class as
+   the other field helpers) */
+static bool json_bool_field_true(const char *body, const char *key) {
+    char pat[64];
+    snprintf(pat, sizeof pat, "\"%s\"", key);
+    const char *p = strstr(body, pat);
+    if (!p) return false;
+    p = strchr(p + strlen(pat), ':');
+    if (!p) return false;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    return strncmp(p, "true", 4) == 0;
+}
+
+/* Build a ChatML prompt from the full message history (system/user/
+   assistant turns, in order). OpenAI clients resend the whole history
+   per request, so multi-turn works statelessly. A default system
+   prompt is prepended when the history has no system message. */
 static char *build_chat_prompt(const char *body) {
-    char *system = NULL, *user = NULL;
+    char **roles = NULL, **contents = NULL;
+    size_t n = 0, cap = 0;
+    bool have_system = false, have_user = false;
     const char *p = body;
     while (1) {
         const char *after_role = NULL;
         char *role = json_string_field(p, "role", &after_role);
         if (!role) break;
-        char *content = json_string_field(after_role, "content", &p);
-        if (content) {
-            if (!strcmp(role, "system")) { free(system); system = content; }
-            else if (!strcmp(role, "user")) { free(user); user = content; }
-            else free(content);
+        const char *after_content = NULL;
+        char *content = json_string_field(after_role, "content", &after_content);
+        if (!content) { /* message without string content: skip it */
+            free(role);
+            p = after_role;
+            continue;
         }
-        free(role);
-        if (!p) break;
+        p = after_content;
+        if (!strcmp(role, "system")) have_system = true;
+        else if (!strcmp(role, "user")) have_user = true;
+        else if (strcmp(role, "assistant")) { /* tool/other roles: skip */
+            free(role); free(content);
+            continue;
+        }
+        if (n == cap) {
+            cap = cap ? cap * 2 : 8;
+            roles = (char **)realloc(roles, cap * sizeof(char *));
+            contents = (char **)realloc(contents, cap * sizeof(char *));
+        }
+        roles[n] = role; contents[n] = content; n++;
     }
-    if (!user) user = json_string_field(body, "content", NULL);
-    if (!user) { free(system); return NULL; }
-    const char *sys_txt = system ? system : "You are a helpful assistant.";
-    size_t need = strlen(sys_txt) + strlen(user) + 128;
+    if (!have_user) {
+        /* shorthand: a bare {"content": "..."} body, single turn */
+        char *user = json_string_field(body, "content", NULL);
+        for (size_t i = 0; i < n; i++) { free(roles[i]); free(contents[i]); }
+        free(roles); free(contents);
+        if (!user) return NULL;
+        size_t need = strlen(user) + 128;
+        char *out = (char *)malloc(need);
+        snprintf(out, need,
+                 "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n"
+                 "<|im_start|>user\n%s<|im_end|>\n"
+                 "<|im_start|>assistant\n", user);
+        free(user);
+        return out;
+    }
+    size_t need = 256;
+    if (!have_system) need += 64;
+    for (size_t i = 0; i < n; i++) need += strlen(roles[i]) + strlen(contents[i]) + 64;
     char *out = (char *)malloc(need);
-    snprintf(out, need,
-             "<|im_start|>system\n%s<|im_end|>\n"
-             "<|im_start|>user\n%s<|im_end|>\n"
-             "<|im_start|>assistant\n", sys_txt, user);
-    free(system); free(user);
+    size_t o = 0;
+    if (!have_system)
+        o += (size_t)snprintf(out + o, need - o,
+                 "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n");
+    for (size_t i = 0; i < n; i++)
+        o += (size_t)snprintf(out + o, need - o, "<|im_start|>%s\n%s<|im_end|>\n",
+                              roles[i], contents[i]);
+    o += (size_t)snprintf(out + o, need - o, "<|im_start|>assistant\n");
+    (void)o;
+    for (size_t i = 0; i < n; i++) { free(roles[i]); free(contents[i]); }
+    free(roles); free(contents);
     return out;
 }
 
-/* Generate completion text; returns malloc'ed string, sets token counts. */
-static char *generate_text(bood_session_t *sess, bood_model_t *m,
-                           const char *prompt, int max_tokens,
-                           const bood_sample_params_t *sp_in,
-                           int32_t *out_prompt_tokens, int32_t *out_completion_tokens) {
+/* Per-token text sink: called with each newly decoded byte delta
+   during generation. Return nonzero to abort generation early
+   (e.g. streaming client disconnected). */
+typedef int (*gen_token_sink_fn)(void *ctx, const char *bytes, size_t len);
+
+/* Generate completion text; returns malloc'ed string, sets token counts.
+   *hit_length (may be NULL) is set when generation stopped because
+   max_tokens was reached rather than EOS. */
+static char *generate_text_sink(bood_session_t *sess, bood_model_t *m,
+                                const char *prompt, int max_tokens,
+                                const bood_sample_params_t *sp_in,
+                                gen_token_sink_fn sink, void *sink_ctx,
+                                int32_t *out_prompt_tokens,
+                                int32_t *out_completion_tokens,
+                                bool *hit_length) {
     int32_t *ptoks = NULL; uint32_t nptoks = 0;
     if (bood_tokenize(m, prompt, false, &ptoks, &nptoks) != 0) return NULL;
     *out_prompt_tokens = (int32_t)nptoks;
@@ -219,20 +305,145 @@ static char *generate_text(bood_session_t *sess, bood_model_t *m,
     }
     char *out = NULL; uint32_t out_len = 0, out_cap = 0;
     int32_t done = 0;
+    bool eos_break = false;
     for (int n = 0; n < max_tokens; n++) {
         if (!logits) break;
         int32_t tok = (int32_t)bood_sample(logits, m->vocab_size, &sp, history, hist_n, &rng);
-        if (tok == m->eos_id) break;
+        if (tok == m->eos_id) { eos_break = true; break; }
+        size_t prev_len = out_len;
         if (bood_token_bytes(m, tok, true, &out, &out_len, &out_cap) != 0) break;
         history[hist_n++] = tok;
         done++;
+        if (sink && out_len > prev_len &&
+            sink(sink_ctx, out + prev_len, (size_t)(out_len - prev_len)) != 0)
+            break; /* sink asked to stop (e.g. client disconnected) */
         if (n + 1 >= max_tokens) break;
         if (bood_eval_token(sess, tok, nptoks + (uint32_t)n, &logits) != 0) break;
     }
+    if (hit_length) *hit_length = !eos_break && done >= max_tokens;
     *out_completion_tokens = done;
     free(ptoks); free(history);
     if (!out) { out = (char *)malloc(1); out[0] = '\0'; }
     return out;
+}
+
+/* --- SSE streaming (stream=true) ------------------------------------
+   Headers + role chunk are sent lazily on the first token, so a
+   prefill failure can still be answered with a plain JSON error.
+   Token deltas may split a multi-byte UTF-8 character; such tails are
+   held back until the next token completes the character, so every
+   SSE chunk is valid UTF-8 on its own. */
+typedef struct {
+    int fd;
+    const char *model;    /* borrowed: server-lifetime string */
+    bool is_chat;
+    bool started;         /* headers + role chunk sent */
+    char *pend;           /* held-back partial UTF-8 tail */
+    size_t pend_len, pend_cap;
+} stream_ctx_t;
+
+static int stream_start(stream_ctx_t *s) {
+    if (s->started) return 0;
+    const char *head =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: text/event-stream\r\n"
+        "Cache-Control: no-cache\r\n"
+        "Connection: close\r\n\r\n";
+    if (send_all_rc(s->fd, head, strlen(head)) != 0) return -1;
+    s->started = true;
+    if (s->is_chat) {
+        char chunk[1024];
+        int n = snprintf(chunk, sizeof chunk,
+            "data: {\"id\":\"chatcmpl-bood\",\"object\":\"chat.completion.chunk\",\"created\":0,"
+            "\"model\":\"%s\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},"
+            "\"finish_reason\":null}]}\n\n", s->model);
+        if (n < 0 || send_all_rc(s->fd, chunk, (size_t)n) != 0) return -1;
+    }
+    return 0;
+}
+
+/* One SSE data chunk. finish_reason==NULL: delta chunk with the given
+   text; otherwise final chunk with empty delta and that finish reason. */
+static int stream_send_text_chunk(stream_ctx_t *s, const char *bytes, size_t len,
+                                  const char *finish_reason) {
+    /* +16 slack: escape budget is 6 bytes/char worst case and the
+       escaper's loop guard needs a few bytes of headroom per char —
+       an exact len*6+1 buffer would silently drop short deltas. */
+    char *esc = (char *)malloc(len * 6 + 16);
+    size_t el = json_escape_into(bytes, len, esc, len * 6 + 16);
+    const char *obj = s->is_chat ? "chat.completion.chunk" : "text_completion.chunk";
+    size_t cap = el + 768;
+    char *msg = (char *)malloc(cap);
+    int n;
+    /* finish_reason==NULL -> text delta chunk, finish_reason:null.
+       Otherwise -> final chunk: empty delta, quoted finish reason. */
+    char frbuf[32];
+    const char *fr = "null";
+    if (finish_reason) {
+        snprintf(frbuf, sizeof frbuf, "\"%s\"", finish_reason);
+        fr = frbuf;
+    }
+    if (s->is_chat) {
+        n = snprintf(msg, cap,
+            "data: {\"id\":\"chatcmpl-bood\",\"object\":\"%s\",\"created\":0,\"model\":\"%s\","
+            "\"choices\":[{\"index\":0,\"delta\":{\"content\":\"%s\"},\"finish_reason\":%s}]}\n\n",
+            obj, s->model, finish_reason ? "" : esc, fr);
+    } else {
+        n = snprintf(msg, cap,
+            "data: {\"id\":\"cmpl-bood\",\"object\":\"%s\",\"created\":0,\"model\":\"%s\","
+            "\"choices\":[{\"index\":0,\"text\":\"%s\",\"finish_reason\":%s}]}\n\n",
+            obj, s->model, finish_reason ? "" : esc, fr);
+    }
+    int rc = (n < 0) ? -1 : send_all_rc(s->fd, msg, (size_t)n);
+    free(esc); free(msg);
+    return rc;
+}
+
+/* Length of the longest prefix of p[0..n) that does not end in the
+   middle of a UTF-8 multi-byte sequence. */
+static size_t utf8_complete_prefix(const unsigned char *p, size_t n) {
+    size_t i = 0, good = 0;
+    while (i < n) {
+        unsigned char c = p[i];
+        size_t l = (c < 0x80) ? 1
+                 : (c & 0xe0) == 0xc0 ? 2
+                 : (c & 0xf0) == 0xe0 ? 3
+                 : (c & 0xf8) == 0xf0 ? 4 : 1; /* invalid lead: pass through */
+        if (i + l > n) break;
+        i += l; good = i;
+    }
+    return good;
+}
+
+static int stream_on_token(void *v, const char *bytes, size_t len) {
+    stream_ctx_t *s = (stream_ctx_t *)v;
+    if (stream_start(s) != 0) return -1;
+    if (s->pend_len + len > s->pend_cap) {
+        size_t ncap = (s->pend_len + len) * 2 + 64;
+        s->pend = (char *)realloc(s->pend, ncap);
+        s->pend_cap = ncap;
+    }
+    memcpy(s->pend + s->pend_len, bytes, len);
+    s->pend_len += len;
+    size_t good = utf8_complete_prefix((const unsigned char *)s->pend, s->pend_len);
+    if (good == 0) return 0;
+    int rc = stream_send_text_chunk(s, s->pend, good, NULL);
+    memmove(s->pend, s->pend + good, s->pend_len - good);
+    s->pend_len -= good;
+    return rc;
+}
+
+static int stream_finish(stream_ctx_t *s, const char *finish_reason) {
+    if (stream_start(s) != 0) return -1;
+    int rc = 0;
+    if (s->pend_len > 0) { /* flush any held-back tail as-is */
+        rc |= stream_send_text_chunk(s, s->pend, s->pend_len, NULL);
+        s->pend_len = 0;
+    }
+    rc |= stream_send_text_chunk(s, "", 0, finish_reason);
+    const char *done = "data: [DONE]\n\n";
+    rc |= send_all_rc(s->fd, done, strlen(done));
+    return rc;
 }
 
 int bood_server_run(bood_model_t *m, const char *host, int port,
@@ -341,11 +552,38 @@ int bood_server_run(bood_model_t *m, const char *host, int port,
                 close(c); free(req);
                 continue;
             }
+            bool stream = json_bool_field_true(body, "stream");
             int32_t npt = 0, nct = 0;
-            char *text = generate_text(sess, m, prompt, max_tokens, &sp, &npt, &nct);
+            bool hit_length = false;
+            char *text = NULL;
+            stream_ctx_t sctx;
+            memset(&sctx, 0, sizeof sctx);
+            if (stream) {
+                int nd = 1; /* flush every SSE chunk promptly */
+                setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &nd, sizeof nd);
+                sctx.fd = c; sctx.model = model_name; sctx.is_chat = is_chat;
+                text = generate_text_sink(sess, m, prompt, max_tokens, &sp,
+                                          stream_on_token, &sctx,
+                                          &npt, &nct, &hit_length);
+            } else {
+                text = generate_text_sink(sess, m, prompt, max_tokens, &sp,
+                                          NULL, NULL, &npt, &nct, &hit_length);
+            }
             free(prompt);
-            if (!text) {
+            if (!text) { /* headers not sent yet (prefill/tokenize failed) */
+                free(sctx.pend);
                 respond_error(c, 500, "generation failed (tokenizer or ctx?)");
+                close(c); free(req);
+                continue;
+            }
+            const char *finish_reason = hit_length ? "length" : "stop";
+            fprintf(stderr, "[bood] %s prompt=%d completion=%d%s\n",
+                    is_chat ? "chat" : "completion", npt, nct,
+                    stream ? " (stream)" : "");
+            if (stream) {
+                stream_finish(&sctx, finish_reason);
+                free(sctx.pend);
+                free(text);
                 close(c); free(req);
                 continue;
             }
@@ -357,19 +595,17 @@ int bood_server_run(bood_model_t *m, const char *host, int port,
                 snprintf(resp, esc_len + strlen(text) + 2048,
                     "{\"id\":\"chatcmpl-bood\",\"object\":\"chat.completion\",\"created\":0,"
                     "\"model\":\"%s\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\","
-                    "\"content\":\"%s\"},\"finish_reason\":\"stop\"}],"
+                    "\"content\":\"%s\"},\"finish_reason\":\"%s\"}],"
                     "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}}",
-                    model_name, esc, npt, nct, npt + nct);
+                    model_name, esc, finish_reason, npt, nct, npt + nct);
             } else {
                 snprintf(resp, esc_len + strlen(text) + 2048,
                     "{\"id\":\"cmpl-bood\",\"object\":\"text_completion\",\"created\":0,"
                     "\"model\":\"%s\",\"choices\":[{\"index\":0,\"text\":\"%s\","
-                    "\"finish_reason\":\"stop\"}],"
+                    "\"finish_reason\":\"%s\"}],"
                     "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}}",
-                    model_name, esc, npt, nct, npt + nct);
+                    model_name, esc, finish_reason, npt, nct, npt + nct);
             }
-            fprintf(stderr, "[bood] %s prompt=%d completion=%d\n",
-                    is_chat ? "chat" : "completion", npt, nct);
             respond_json(c, 200, resp);
             free(text); free(esc); free(resp);
         } else {

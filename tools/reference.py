@@ -62,7 +62,8 @@ def forward(g, tokens, rope_mode="neox"):
              ["attn_norm.weight", "attn_q.weight", "attn_k.weight", "attn_v.weight",
               "attn_output.weight", "ffn_norm.weight", "ffn_gate.weight",
               "ffn_up.weight", "ffn_down.weight"]}
-        for bname in ["attn_q.bias", "attn_k.bias", "attn_v.bias"]:
+        for bname in ["attn_q.bias", "attn_k.bias", "attn_v.bias",
+                      "attn_q_norm.weight", "attn_k_norm.weight"]:
             if p + bname in g.tensors:
                 L[bname] = g.dequant(p + bname)
         layers.append(L)
@@ -82,6 +83,14 @@ def forward(g, tokens, rope_mode="neox"):
             if "attn_q.bias" in L: q = q + L["attn_q.bias"]
             if "attn_k.bias" in L: k = k + L["attn_k.bias"]
             if "attn_v.bias" in L: v = v + L["attn_v.bias"]
+            if "attn_q_norm.weight" in L:  # Qwen3 per-head q/k RMSNorm
+                for hh in range(nh):
+                    q[hh * hd:(hh + 1) * hd] = rmsnorm(
+                        q[hh * hd:(hh + 1) * hd], L["attn_q_norm.weight"], eps)
+            if "attn_k_norm.weight" in L:
+                for hh in range(nkv):
+                    k[hh * hd:(hh + 1) * hd] = rmsnorm(
+                        k[hh * hd:(hh + 1) * hd], L["attn_k_norm.weight"], eps)
             for hh in range(nh):
                 q[hh * hd:(hh + 1) * hd] = rope(q[hh * hd:(hh + 1) * hd], pos, rope_dim, base, rope_mode, hd)
             for hh in range(nkv):
@@ -112,14 +121,18 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("model")
     ap.add_argument("--tokens", default="10,20,30,40,50")
-    ap.add_argument("--rope", choices=["neox", "interleaved"], default="neox")
+    ap.add_argument("--rope", choices=["neox", "interleaved", "auto"], default="neox")
     ap.add_argument("--bood", default="./bood")
     ap.add_argument("--tol", type=float, default=2e-3)
     args = ap.parse_args()
 
     toks = [int(t) for t in args.tokens.split(",")]
     g = GGUF(args.model)
-    ref = forward(g, toks, args.rope)
+    rope_mode = args.rope
+    if rope_mode == "auto":  # mirror engine.c: llama-arch -> interleaved
+        rope_mode = ("interleaved" if g.kv["general.architecture"] == "llama"
+                     else "neox")
+    ref = forward(g, toks, rope_mode)
 
     with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as tf:
         dump = tf.name
