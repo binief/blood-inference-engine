@@ -32,7 +32,7 @@ test: bood
 	@set -e; \
 	tmp=$$(mktemp -d); \
 	trap 'rm -rf $$tmp' EXIT; \
-	for q in f32 f16 q8_0 q4_0; do \
+	for q in f32 f16 q8_0 q4_0 q4_1 q5_0 q5_1; do \
 		$(PYTHON) tools/make_tiny_gguf.py --quant $$q --out $$tmp/tiny-$$q.gguf; \
 	done; \
 	$(PYTHON) tools/make_tiny_gguf.py --quant f32 --arch llama --out $$tmp/tiny-llama-f32.gguf; \
@@ -46,11 +46,15 @@ test: bood
 	$(PYTHON) tools/reference.py $$tmp/tiny-qwen3-f32.gguf --bood ./bood --rope auto; \
 	$(PYTHON) tools/reference.py $$tmp/tiny-q8_0.gguf --bood ./bood --tol 0.05; \
 	$(PYTHON) tools/reference.py $$tmp/tiny-q4_0.gguf --bood ./bood --tol 0.05; \
+	$(PYTHON) tools/reference.py $$tmp/tiny-q4_1.gguf --bood ./bood --tol 0.05; \
+	$(PYTHON) tools/reference.py $$tmp/tiny-q5_0.gguf --bood ./bood --tol 0.05; \
+	$(PYTHON) tools/reference.py $$tmp/tiny-q5_1.gguf --bood ./bood --tol 0.05; \
 	for q in q2_k q3_k q4_k q5_k q6_k; do \
 		$(PYTHON) tools/reference.py $$tmp/tiny-$$q.gguf --bood ./bood --tol 0.08; \
 	done; \
 	./bood run -m $$tmp/tiny-q4_0.gguf --prompt-tokens 10,20,30,40,50 \
 		-n 8 --greedy --no-chat -t 2 >/dev/null; \
+	$(PYTHON) tools/test_server.py $$tmp/tiny-q4_0.gguf ./bood; \
 	echo "make test: all passed"
 
 clean:

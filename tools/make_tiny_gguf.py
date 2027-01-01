@@ -18,7 +18,7 @@ ARCH = "qwen2"  # -> C engine AUTO rope = neox (matches reference.py)
 QK_NORM = False  # --qk-norm: emit attn_q_norm/attn_k_norm (Qwen3-style)
 NL, D, FF, NH, NKV, VOCAB, CTX = 4, 128, 256, 4, 2, 320, 512
 HEAD_DIM = D // NH
-T_F32, T_F16, T_Q4_0, T_Q8_0 = 0, 1, 2, 8
+T_F32, T_F16, T_Q4_0, T_Q4_1, T_Q5_0, T_Q5_1, T_Q8_0 = 0, 1, 2, 3, 6, 7, 8
 T_Q2_K, T_Q3_K, T_Q4_K, T_Q5_K, T_Q6_K = 10, 11, 12, 13, 14
 K_QUANTS = ("q2_k", "q3_k", "q4_k", "q5_k", "q6_k")
 
@@ -57,6 +57,56 @@ def quantize_q4_0(w):
     out = np.empty((rows, cols // 32, 18), dtype=np.uint8)
     out[:, :, 0:2] = scales.astype("<f2").view(np.uint8).reshape(rows, cols // 32, 2)
     out[:, :, 2:18] = qs[:, :, :16].astype(np.uint8) | (qs[:, :, 16:].astype(np.uint8) << 4)
+    return out.tobytes()
+
+
+def _pack_q5_qh(q):  # q: (..., 32) values 0..31 -> (...,) uint32 high bits
+    bits = ((q >> 4) & 1).astype(np.uint64)
+    return (bits * (np.uint64(1) << np.arange(32, dtype=np.uint64))).sum(axis=-1).astype("<u4")
+
+
+def quantize_q4_1(w):  # value = d*q + m, q in 0..15 (affine min/max)
+    rows, cols = w.shape
+    blocks = w.reshape(rows, cols // 32, 32)
+    mn = blocks.min(axis=2)
+    mx = blocks.max(axis=2)
+    d = (mx - mn) / 15.0
+    q = np.round((blocks - mn[:, :, None]) / np.where(d == 0, 1.0, d)[:, :, None])
+    qs = q.clip(0, 15).astype(np.uint8)
+    out = np.empty((rows, cols // 32, 20), dtype=np.uint8)
+    out[:, :, 0:2] = d.astype("<f2").view(np.uint8).reshape(rows, cols // 32, 2)
+    out[:, :, 2:4] = mn.astype("<f2").view(np.uint8).reshape(rows, cols // 32, 2)
+    out[:, :, 4:20] = qs[:, :, :16] | (qs[:, :, 16:] << 4)
+    return out.tobytes()
+
+
+def quantize_q5_0(w):  # value = d*(q-16), q in 0..31 (symmetric)
+    rows, cols = w.shape
+    blocks = w.reshape(rows, cols // 32, 32)
+    amax = np.max(np.abs(blocks), axis=2)
+    d = amax / 15.0
+    qs = np.round(blocks / np.where(d == 0, 1.0, d)[:, :, None]).clip(-15, 15).astype(np.int32) + 16
+    qs = qs.astype(np.uint8)
+    out = np.empty((rows, cols // 32, 22), dtype=np.uint8)
+    out[:, :, 0:2] = d.astype("<f2").view(np.uint8).reshape(rows, cols // 32, 2)
+    out[:, :, 2:6] = _pack_q5_qh(qs).view(np.uint8).reshape(rows, cols // 32, 4)
+    out[:, :, 6:22] = qs[:, :, :16] & 0x0F | ((qs[:, :, 16:] & 0x0F) << 4)
+    return out.tobytes()
+
+
+def quantize_q5_1(w):  # value = d*q + m, q in 0..31 (affine min/max)
+    rows, cols = w.shape
+    blocks = w.reshape(rows, cols // 32, 32)
+    mn = blocks.min(axis=2)
+    mx = blocks.max(axis=2)
+    d = (mx - mn) / 31.0
+    q = np.round((blocks - mn[:, :, None]) / np.where(d == 0, 1.0, d)[:, :, None])
+    qs = q.clip(0, 31).astype(np.uint8)
+    out = np.empty((rows, cols // 32, 24), dtype=np.uint8)
+    out[:, :, 0:2] = d.astype("<f2").view(np.uint8).reshape(rows, cols // 32, 2)
+    out[:, :, 2:4] = mn.astype("<f2").view(np.uint8).reshape(rows, cols // 32, 2)
+    out[:, :, 4:8] = _pack_q5_qh(qs).view(np.uint8).reshape(rows, cols // 32, 4)
+    out[:, :, 8:24] = qs[:, :, :16] & 0x0F | ((qs[:, :, 16:] & 0x0F) << 4)
     return out.tobytes()
 
 
@@ -260,6 +310,12 @@ def build_tensors(rng, quant):
             tensors.append((name, dims, T_Q8_0, quantize_q8_0(w)))
         elif q == "q4_0":
             tensors.append((name, dims, T_Q4_0, quantize_q4_0(w)))
+        elif q == "q4_1":
+            tensors.append((name, dims, T_Q4_1, quantize_q4_1(w)))
+        elif q == "q5_0":
+            tensors.append((name, dims, T_Q5_0, quantize_q5_0(w)))
+        elif q == "q5_1":
+            tensors.append((name, dims, T_Q5_1, quantize_q5_1(w)))
         elif q == "q4_k":
             tensors.append((name, dims, T_Q4_K, quantize_q4_k_bytes(w)))
         elif q == "q5_k":
@@ -391,7 +447,7 @@ def write_gguf(path, tensors, tokens, types):
 def main():
     global D, FF, HEAD_DIM, ARCH, QK_NORM
     ap = argparse.ArgumentParser()
-    ap.add_argument("--quant", choices=["f32", "f16", "q8_0", "q4_0"] + list(K_QUANTS),
+    ap.add_argument("--quant", choices=["f32", "f16", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1"] + list(K_QUANTS),
                     default="f32")
     ap.add_argument("--arch", choices=["qwen2", "qwen3", "llama"], default="qwen2",
                     help="architecture string (llama -> AUTO interleaved RoPE)")

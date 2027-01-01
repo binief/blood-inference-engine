@@ -7,7 +7,7 @@ import struct
 
 import numpy as np
 
-GGML_Q4_0, GGML_Q8_0 = 2, 8
+GGML_Q4_0, GGML_Q4_1, GGML_Q5_0, GGML_Q5_1, GGML_Q8_0 = 2, 3, 6, 7, 8
 GGML_F16, GGML_F32 = 1, 0
 GGML_Q2_K, GGML_Q3_K, GGML_Q4_K, GGML_Q5_K, GGML_Q6_K = 10, 11, 12, 13, 14
 _TYPE_SIZE = {GGML_F32: (1, 4), GGML_F16: (1, 2), 2: (32, 18), 3: (32, 20),
@@ -137,6 +137,30 @@ class GGUF:
             out[:, :, :16] = (q & 0x0F).astype(np.float32) - 8.0
             out[:, :, 16:] = (q >> 4).astype(np.float32) - 8.0
             return (out * scales).reshape(rows, cols)
+        if tp == GGML_Q4_1:
+            arr = np.frombuffer(raw, dtype=np.uint8).reshape(rows, nb, 20)
+            d = _f16(arr[:, :, 0:2])[:, :, None]
+            m = _f16(arr[:, :, 2:4])[:, :, None]
+            q = arr[:, :, 4:20]
+            out = np.empty((rows, nb, 32), dtype=np.float32)
+            out[:, :, :16] = (q & 0x0F).astype(np.float32)
+            out[:, :, 16:] = (q >> 4).astype(np.float32)
+            return (out * d + m).reshape(rows, cols)
+        if tp in (GGML_Q5_0, GGML_Q5_1):
+            bsz = 22 if tp == GGML_Q5_0 else 24
+            arr = np.frombuffer(raw, dtype=np.uint8).reshape(rows, nb, bsz)
+            d = _f16(arr[:, :, 0:2])[:, :, None]
+            off = 2 if tp == GGML_Q5_0 else 4
+            qh = arr[:, :, off:off + 4].copy().view("<u4").reshape(rows, nb)
+            q = arr[:, :, off + 4:off + 20]
+            shifts = np.arange(16, dtype=np.uint32)
+            lo = (q & 0x0F).astype(np.uint32) | (((qh[:, :, None] >> shifts) & 1) << 4)
+            hi = (q >> 4).astype(np.uint32) | (((qh[:, :, None] >> (shifts + 16)) & 1) << 4)
+            out = np.concatenate([lo, hi], axis=2).astype(np.float32)
+            if tp == GGML_Q5_0:
+                return ((out - 16.0) * d).reshape(rows, cols)
+            m = _f16(arr[:, :, 2:4])[:, :, None]
+            return (out * d + m).reshape(rows, cols)
         if tp in (GGML_Q4_K, GGML_Q5_K):
             bsz = 144 if tp == GGML_Q4_K else 176
             nsb = cols // 256
