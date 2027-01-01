@@ -57,7 +57,7 @@ void bood_quant_prof(double *act_s, double *batch_s,
 /* block size / bytes per block for each ggml type we can at least size */
 int bood_ggml_block_size(uint32_t type) {
     switch (type) {
-    case BOOD_GGML_F32: case BOOD_GGML_F16: case 30 /*BF16*/: return 1;
+    case BOOD_GGML_F32: case BOOD_GGML_F16: case BOOD_GGML_BF16: return 1;
     case BOOD_GGML_Q4_0: case BOOD_GGML_Q4_1:
     case BOOD_GGML_Q5_0: case BOOD_GGML_Q5_1:
     case BOOD_GGML_Q8_0: case 9 /*Q8_1*/: return 32;
@@ -82,7 +82,7 @@ int bood_ggml_block_size(uint32_t type) {
 int bood_ggml_type_size(uint32_t type) {
     switch (type) {
     case BOOD_GGML_F32: return 4;
-    case BOOD_GGML_F16: case 30: return 2;
+    case BOOD_GGML_F16: case BOOD_GGML_BF16: return 2;
     case BOOD_GGML_Q4_0: return 18;
     case BOOD_GGML_Q4_1: return 20;
     case BOOD_GGML_Q5_0: return 22;
@@ -119,7 +119,7 @@ int bood_ggml_type_size(uint32_t type) {
 }
 bool bood_ggml_supported(uint32_t type) {
     switch (type) {
-    case BOOD_GGML_F32: case BOOD_GGML_F16:
+    case BOOD_GGML_F32: case BOOD_GGML_F16: case BOOD_GGML_BF16:
     case BOOD_GGML_Q4_0: case BOOD_GGML_Q4_1:
     case BOOD_GGML_Q5_0: case BOOD_GGML_Q5_1:
     case BOOD_GGML_Q8_0:
@@ -217,6 +217,13 @@ void bood_dequant_row(const bood_tensor_t *w, uint64_t row,
     case BOOD_GGML_F16: {
         const uint16_t *r = (const uint16_t *)base + row * ncol;
         for (uint64_t i = 0; i < ncol; i++) out[i] = bood_fp16_to_f32(r[i]);
+        return; }
+    case BOOD_GGML_BF16: {
+        const uint16_t *r = (const uint16_t *)base + row * ncol;
+        for (uint64_t i = 0; i < ncol; i++) {
+            uint32_t u = (uint32_t)r[i] << 16;
+            float f; memcpy(&f, &u, 4); out[i] = f;
+        }
         return; }
     case BOOD_GGML_Q8_0: {
         uint64_t nb = ncol / 32;
@@ -2094,6 +2101,32 @@ static void matvec_q3_k(const bood_tensor_t *w, const float *x, float *y,
     }
     free(sum16);
 }
+
+/* BF16 matvec: widen u16 -> u32 << 16 -> f32 (no F16C needed). */
+static void matvec_bf16_avx(const bood_tensor_t *w, const float *x, float *y,
+                            int64_t nrow, int64_t ncol) {
+    const uint16_t *W = (const uint16_t *)w->data;
+    int64_t nv = ncol / 8;
+    #pragma omp parallel for schedule(static) if(nrow >= 512)
+    for (int64_t r = 0; r < nrow; r++) {
+        const uint16_t *wr = W + r * ncol;
+        __m256 acc = _mm256_setzero_ps();
+        for (int64_t v = 0; v < nv; v++) {
+            __m256i u = _mm256_cvtepu16_epi32(
+                _mm_loadu_si128((const __m128i *)(wr + v * 8)));
+            acc = fmadd256_ps(
+                _mm256_castsi256_ps(_mm256_slli_epi32(u, 16)),
+                _mm256_loadu_ps(x + v * 8), acc);
+        }
+        float s = hsum256(acc);
+        for (int64_t i = nv * 8; i < ncol; i++) {
+            uint32_t uu = (uint32_t)wr[i] << 16;
+            float f; memcpy(&f, &uu, 4);
+            s += f * x[i];
+        }
+        y[r] = s;
+    }
+}
 #endif /* __AVX2__ */
 
 #if defined(__AVX2__) && defined(__FMA__)
@@ -3434,6 +3467,8 @@ void bood_matvec(const bood_tensor_t *w, const float *x, float *y) {
     case BOOD_GGML_F16:
         matvec_f16_avx(w, x, y, nrow, ncol); return;
 #endif
+    case BOOD_GGML_BF16:
+        matvec_bf16_avx(w, x, y, nrow, ncol); return;
 #endif
     default: break;
     }

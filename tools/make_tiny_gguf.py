@@ -20,6 +20,7 @@ NL, D, FF, NH, NKV, VOCAB, CTX = 4, 128, 256, 4, 2, 320, 512
 N_EXPERT, N_EXPERT_USED, SHARED_EXP = 0, 2, False  # --moe N / --moe-used K / --shared-expert
 HEAD_DIM = D // NH
 T_F32, T_F16, T_Q4_0, T_Q4_1, T_Q5_0, T_Q5_1, T_Q8_0 = 0, 1, 2, 3, 6, 7, 8
+T_BF16 = 30
 T_Q2_K, T_Q3_K, T_Q4_K, T_Q5_K, T_Q6_K = 10, 11, 12, 13, 14
 T_IQ2_XXS, T_IQ2_XS, T_IQ3_XXS, T_IQ1_S = 16, 17, 18, 19
 T_IQ4_NL, T_IQ3_S, T_IQ2_S, T_IQ4_XS, T_IQ1_M = 20, 21, 22, 23, 29
@@ -447,6 +448,8 @@ def build_tensors(rng, quant):
             return T_F32, w.astype("<f4").tobytes()
         if q == "f16":
             return T_F16, w.astype("<f2").tobytes()
+        if q == "bf16":
+            return T_BF16, (w.view(np.uint32) >> 16).astype("<u2").tobytes()
         if q == "q8_0":
             return T_Q8_0, quantize_q8_0(w)
         if q == "q4_0":
@@ -635,7 +638,7 @@ def write_gguf(path, tensors, tokens, types):
 def main():
     global D, FF, HEAD_DIM, NH, NKV, CTX, ARCH, QK_NORM, N_EXPERT, N_EXPERT_USED, SHARED_EXP, TRELLIS
     ap = argparse.ArgumentParser()
-    ap.add_argument("--quant", choices=["f32", "f16", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1"] + list(K_QUANTS) +
+    ap.add_argument("--quant", choices=["f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1"] + list(K_QUANTS) +
                     ["iq4_nl", "iq4_xs", "iq2_s", "iq2_xxs", "iq2_xs",
                      "iq3_xxs", "iq3_s", "iq1_s", "iq1_m",
                      "iq2_k", "iq3_k", "iq4_k", "iq5_k", "iq6_k",
