@@ -754,11 +754,19 @@ static void quantize_act_batch(const float *x, int64_t n, uint32_t ntok,
         tls_bqsum = (int32_t *)malloc(total * sizeof(int32_t));
         tls_bcap_blocks = total;
     }
+    /* tokens are independent slices of the scratch; parallelize for
+       full chunks (was serial: the other core idled through it).
+       NOTE: the buffers are __thread locals of the calling thread —
+       workers would see NULL copies, so capture plain locals first. */
+    int8_t *bqx = tls_bqx;
+    float *bqs = tls_bqs;
+    int32_t *bqsum = tls_bqsum;
+    #pragma omp parallel for schedule(static) if(total >= 1024)
     for (uint32_t t = 0; t < ntok; t++) {
         const float *xt = x + (size_t)t * (size_t)n;
-        int8_t *qxt = tls_bqx + (size_t)t * (size_t)nb * 32;
-        float *qst = tls_bqs + (size_t)t * (size_t)nb;
-        int32_t *qsumt = tls_bqsum + (size_t)t * (size_t)nb;
+        int8_t *qxt = bqx + (size_t)t * (size_t)nb * 32;
+        float *qst = bqs + (size_t)t * (size_t)nb;
+        int32_t *qsumt = bqsum + (size_t)t * (size_t)nb;
         for (int64_t b = 0; b < nb; b++) {
             int64_t rem = n - b * 32;
             int cnt = rem < 32 ? (int)rem : 32;
@@ -772,6 +780,16 @@ static void quantize_act_batch(const float *x, int64_t n, uint32_t ntok,
     *nb_out = nb;
     atomic_fetch_add(&g_batch_ns, (uint64_t)(quant_now_ns() - _t0));
     atomic_fetch_add(&g_batch_calls, 1);
+}
+
+/* Public front-end (engine.c): quantized activations live in
+   thread-local scratch, valid until the next call on this thread. */
+int8_t *bood_quantize_act_batch(const float *x, int64_t n, uint32_t ntok,
+                                float **qs_out, int32_t **qsum_out,
+                                int64_t *nb_out) {
+    int8_t *qx;
+    quantize_act_batch(x, n, ntok, &qx, qs_out, qsum_out, nb_out);
+    return qx;
 }
 
 /* ---- scalar reference matvec (any supported type, via dequant) ------- */
@@ -2527,10 +2545,10 @@ DEF_Q4_TILE(6, 2)
 DEF_Q4_TILE(7, 1)
 DEF_Q4_TILE(8, 4)
 
-static void matmat_q4_0_grouped(const bood_tensor_t *w, const float *x, float *y,
-                                uint32_t ntok, int64_t nrow, int64_t ncol) {
-    int8_t *qx; float *qs; int32_t *qsum; int64_t nb;
-    quantize_act_batch(x, ncol, ntok, &qx, &qs, &qsum, &nb);
+static void matmat_q4_0_grouped_q(const bood_tensor_t *w, const int8_t *qx,
+                                  const float *qs, const int32_t *qsum,
+                                  int64_t nb, float *y, uint32_t ntok,
+                                  int64_t nrow) {
     int64_t ng = nrow / BOOD_GROUP;
     const uint8_t *W = (const uint8_t *)w->packed;
     const float *S = w->packed_sc;
@@ -2553,13 +2571,19 @@ static void matmat_q4_0_grouped(const bood_tensor_t *w, const float *x, float *y
     }
 }
 
-
-static void matmat_q8_0_grouped(const bood_tensor_t *w, const float *x, float *y,
+static void matmat_q4_0_grouped(const bood_tensor_t *w, const float *x, float *y,
                                 uint32_t ntok, int64_t nrow, int64_t ncol) {
-    uint32_t full = ntok & ~7u;
+    int8_t *qx; float *qs; int32_t *qsum; int64_t nb;
+    quantize_act_batch(x, ncol, ntok, &qx, &qs, &qsum, &nb);
+    matmat_q4_0_grouped_q(w, qx, qs, qsum, nb, y, ntok, nrow);
+}
+
+
+static void matmat_q8_0_grouped_q(const bood_tensor_t *w, const int8_t *qx,
+                                  const float *qs, const int32_t *qsum,
+                                  int64_t nb, float *y, uint32_t full,
+                                  int64_t nrow) {
     if (full) {
-        int8_t *qx; float *qs; int32_t *qsum; int64_t nb;
-        quantize_act_batch(x, ncol, full, &qx, &qs, &qsum, &nb);
         int64_t ng = nrow / BOOD_GROUP;
         const uint8_t *W = (const uint8_t *)w->packed;
         #pragma omp parallel for schedule(static) if(ng >= 128)
@@ -2605,6 +2629,16 @@ static void matmat_q8_0_grouped(const bood_tensor_t *w, const float *x, float *y
                             hsum256(acc[r][t]) + corr[r][t];
             }
         }
+    }
+}
+
+static void matmat_q8_0_grouped(const bood_tensor_t *w, const float *x, float *y,
+                                uint32_t ntok, int64_t nrow, int64_t ncol) {
+    uint32_t full = ntok & ~7u;
+    if (full) {
+        int8_t *qx; float *qs; int32_t *qsum; int64_t nb;
+        quantize_act_batch(x, ncol, full, &qx, &qs, &qsum, &nb);
+        matmat_q8_0_grouped_q(w, qx, qs, qsum, nb, y, full, nrow);
     }
     if (full < ntok)
         matmat_q8_0(w, x + (size_t)full * (size_t)ncol,
@@ -2705,6 +2739,27 @@ void bood_matmat(const bood_tensor_t *w, const float *x, float *y,
     for (uint32_t t = 0; t < ntok; t++)
         bood_matvec(w, x + (size_t)t * (size_t)ncol,
                     y + (size_t)t * (size_t)nrow);
+}
+
+/* Matmat on pre-quantized activations (bood_quantize_act_batch with
+   this tensor's row length). Uses the grouped kernels when packed;
+   otherwise falls back to bood_matmat (which re-quantizes). */
+void bood_matmat_preq(const bood_tensor_t *w, const int8_t *qx,
+                      const float *qs, const int32_t *qsum, int64_t nb,
+                      const float *x, float *y, uint32_t ntok) {
+    if (!w || !y || ntok == 0) return;
+#if defined(__AVX2__)
+    int64_t nrow = (int64_t)w->dims[1];
+    if (w->packed && w->type == BOOD_GGML_Q4_0) {
+        matmat_q4_0_grouped_q(w, qx, qs, qsum, nb, y, ntok, nrow);
+        return;
+    }
+    if (w->packed && w->type == BOOD_GGML_Q8_0 && (ntok & 7u) == 0) {
+        matmat_q8_0_grouped_q(w, qx, qs, qsum, nb, y, ntok, nrow);
+        return;
+    }
+#endif
+    bood_matmat(w, x, y, ntok);
 }
 
 void bood_matvec_expert(const bood_tensor_t *w, uint32_t expert,

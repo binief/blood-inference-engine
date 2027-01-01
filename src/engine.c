@@ -671,9 +671,14 @@ static int eval_prompt_impl(bood_session_t *s, const int32_t *tokens,
                         (const float *)L->attn_norm->data,
                         s->bx_norm + (size_t)t * n_embd, n_embd, m->rms_eps);
             PROF_REC(s, BOOD_P_NORM);
-            bood_matmat(L->attn_q, s->bx_norm, s->bq, T);
-            bood_matmat(L->attn_k, s->bx_norm, s->bk, T);
-            bood_matmat(L->attn_v, s->bx_norm, s->bv, T);
+            {   /* one activation quantization serves q/k/v */
+                float *aqs; int32_t *aqsum; int64_t anb;
+                int8_t *aqx = bood_quantize_act_batch(s->bx_norm, n_embd, T,
+                                                      &aqs, &aqsum, &anb);
+                bood_matmat_preq(L->attn_q, aqx, aqs, aqsum, anb, s->bx_norm, s->bq, T);
+                bood_matmat_preq(L->attn_k, aqx, aqs, aqsum, anb, s->bx_norm, s->bk, T);
+                bood_matmat_preq(L->attn_v, aqx, aqs, aqsum, anb, s->bx_norm, s->bv, T);
+            }
             PROF_REC(s, BOOD_P_MATMUL);
             for (uint32_t t = 0; t < T; t++) {
                 add_bias(s->bq + (size_t)t * q_dim, L->q_bias, q_dim);
@@ -772,8 +777,13 @@ static int eval_prompt_impl(bood_session_t *s, const int32_t *tokens,
                 PROF_REC(s, BOOD_P_MATMUL);
                 PROF_REC(s, BOOD_P_GLUE);
             } else {
-                bood_matmat(L->ffn_gate, s->bx_norm, s->bff_gate, T);
-                bood_matmat(L->ffn_up, s->bx_norm, s->bff_up, T);
+                {   /* one activation quantization serves gate/up */
+                    float *aqs; int32_t *aqsum; int64_t anb;
+                    int8_t *aqx = bood_quantize_act_batch(s->bx_norm, n_embd, T,
+                                                          &aqs, &aqsum, &anb);
+                    bood_matmat_preq(L->ffn_gate, aqx, aqs, aqsum, anb, s->bx_norm, s->bff_gate, T);
+                    bood_matmat_preq(L->ffn_up, aqx, aqs, aqsum, anb, s->bx_norm, s->bff_up, T);
+                }
                 PROF_REC(s, BOOD_P_MATMUL);
                 for (uint32_t t = 0; t < T; t++) {
                     const float *gate = s->bff_gate + (size_t)t * m->n_ff;

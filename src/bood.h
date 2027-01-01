@@ -163,6 +163,17 @@ void bood_matvec(const bood_tensor_t *w, const float *x, float *y);
 #define BOOD_PREFILL_CHUNK 32
 void bood_matmat(const bood_tensor_t *w, const float *x, float *y,
                  uint32_t ntok);
+/* Quantize [ntok][n] activations into thread-local scratch (valid
+   until the next call on this thread); pair with bood_matmat_preq
+   to share one quantization across several matmats (q/k/v, gate/up). */
+int8_t *bood_quantize_act_batch(const float *x, int64_t n, uint32_t ntok,
+                                float **qs_out, int32_t **qsum_out,
+                                int64_t *nb_out);
+/* Matmat on pre-quantized activations; falls back to bood_matmat
+   (re-quantizing) when the tensor has no grouped layout. */
+void bood_matmat_preq(const bood_tensor_t *w, const int8_t *qx,
+                      const float *qs, const int32_t *qsum, int64_t nb,
+                      const float *x, float *y, uint32_t ntok);
 /* Dequantize one row (used for embeddings). */
 void bood_dequant_row(const bood_tensor_t *w, uint64_t row,
                       float *out, uint64_t ncol);
