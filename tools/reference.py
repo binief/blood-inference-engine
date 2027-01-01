@@ -157,6 +157,9 @@ def main():
     ap.add_argument("--rope", choices=["neox", "interleaved", "auto"], default="neox")
     ap.add_argument("--bood", default="./bood")
     ap.add_argument("--tol", type=float, default=2e-3)
+    ap.add_argument("--min-cos", type=float, default=0.999,
+                    help="cosine floor (lower it for lossy KV-cache modes, "
+                         "e.g. BOOD_KV_Q4=1 where 4-bit K/V costs ~1-2%)")
     args = ap.parse_args()
 
     toks = [int(t) for t in args.tokens.split(",")]
@@ -190,7 +193,7 @@ def main():
     arg_ok = int(np.argmax(got)) == int(np.argmax(ref))
     print(f"max|diff|={maxdiff:.3e}  cosine={cos:.8f}  argmax_match={arg_ok}  "
           f"ref_argmax={int(np.argmax(ref))} got_argmax={int(np.argmax(got))}")
-    ok = maxdiff <= args.tol and cos > 0.999  # quantized runs: use --tol 0.05
+    ok = maxdiff <= args.tol and cos > args.min_cos  # quantized runs: --tol 0.05
     print("PASS" if ok else f"FAIL (tol={args.tol})")
     sys.exit(0 if ok else 1)
 

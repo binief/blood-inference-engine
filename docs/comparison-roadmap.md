@@ -408,6 +408,23 @@ layout analyzed but not implemented: unpack shuffles (~8 ops/chunk)
 would saturate the shuffle port at our tile sizes, erasing the
 traffic saving; expanded-layout DRAM traffic is overlapped, not bound.
 
+2027-01-01 (second follow-up): Q4-KV implemented as opt-in
+(`BOOD_KV_Q4=1`): nibble-packed K/V (signed+8), decode fast path
+expands nibbles in-register for `dpbusd` (correction −8·Σq, unit-tested
+exact vs scalar) and u8→epi32→ps for V. Decode@4k ≈ Q8 (~44 vs ~45
+tok/s interleaved) — shuffle expansion eats the traffic saving, same
+story as A1 — but KV memory halves vs Q8, so it is a
+context/memory feature; prefill over Q4 KV is slower (serial scalar
+unpack), documented. Two A1 levers measured and REVERTED: prefill
+attention QB8 (correct incl. F32-exact, but ~3% slower than QB4
+interleaved: 229–235 vs 238–243 pp768; KV re-reads are not the
+binder, register pressure is) and an AVX-512 act-quantizer (~28%
+slower than AVX2: extract/shuffle bound, 246–260 vs 192–201 ms).
+Audit §D fixes also landed: README current numbers/limitations,
+`make test` 16/40-token and KV-mode (Q8/Q4) reference cases,
+`make_tiny_gguf.py --nkv/--ctx`, `reference.py --min-cos`, and the
+`bood.h`/`main.c` warning cleanup.
+
 ## Appendix A — Verified vs hypothesis ledger
 
 | Claim | Grade | Basis |

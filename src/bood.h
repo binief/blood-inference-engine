@@ -249,10 +249,14 @@ typedef struct bood_session {
          0 = F32 in kv_k/kv_v (above)
          8 = per-(layer,head,pos) symmetric Q8_0 in kv_kq/kv_vq with
              fp32 scales kv_ks/kv_vs; reads dequantize into k_deq/v_deq.
-       kv_quant is chosen at session creation (BOOD_KV_Q8=1). */
+         4 = same scales, but values nibble-packed (call it Q4_0 KV):
+             (head_dim+1)/2 bytes per slice, nibble = signed + 8.
+       kv_quant is chosen at session creation (BOOD_KV_Q8=1 /
+       BOOD_KV_Q4=1, Q4 wins if both set). Decode has integer fast
+       paths for both quantized modes on AVX-512-VNNI builds. */
     float *kv_k; /* [n_layer][n_ctx][n_kv_dim] elements, head-major order */
     float *kv_v;
-    int      kv_quant; /* 0 = F32, 8 = Q8_0 KV */
+    int      kv_quant; /* 0 = F32, 8 = Q8_0 KV, 4 = Q4_0 KV */
     int8_t  *kv_kq, *kv_vq;
     float   *kv_ks, *kv_vs;
     float   *k_deq, *v_deq; /* [head_dim] dequant scratch */
@@ -324,7 +328,7 @@ uint32_t bood_sample(const float *logits, uint32_t vocab,
    With temp != 0 this falls back to plain one-token decoding (draft
    verification here is greedy-only). Generated ids go to out_tokens
    (capacity max_new); stats (may be NULL) receives
-   [rounds, drafted_tokens, accepted_tokens]. *prefill_s/*decode_s
+   [rounds, drafted_tokens, accepted_tokens]. prefill_s / decode_s
    (may be NULL) split prompt eval vs generation time. Returns the
    generated count or -1 on error. */
 int bood_generate_spec(bood_session_t *s, const int32_t *prompt,

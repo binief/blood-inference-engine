@@ -610,7 +610,7 @@ def write_gguf(path, tensors, tokens, types):
 
 
 def main():
-    global D, FF, HEAD_DIM, NH, ARCH, QK_NORM, N_EXPERT, N_EXPERT_USED, SHARED_EXP
+    global D, FF, HEAD_DIM, NH, NKV, CTX, ARCH, QK_NORM, N_EXPERT, N_EXPERT_USED, SHARED_EXP
     ap = argparse.ArgumentParser()
     ap.add_argument("--quant", choices=["f32", "f16", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1"] + list(K_QUANTS) +
                     ["iq4_nl", "iq4_xs", "iq2_s", "iq2_xxs", "iq2_xs",
@@ -627,6 +627,11 @@ def main():
                          "for every matrix to be stored as K; else Q8_0 fallback)")
     ap.add_argument("--ff", type=int, default=None, help="feed-forward dim override")
     ap.add_argument("--nh", type=int, default=None, help="attention head count override")
+    ap.add_argument("--nkv", type=int, default=None,
+                    help="KV head count override (GQA shape, e.g. 8 for a "
+                         "Qwen3-4B-shaped fixture; default 2)")
+    ap.add_argument("--ctx", type=int, default=None,
+                    help="context_length override (default 512)")
     ap.add_argument("--hd", type=int, default=None,
                     help="head_dim override (decoupled q_dim = nh*hd != d, Qwen3-style)")
     ap.add_argument("--name", default=None, help="output model name (default: quant)")
@@ -642,6 +647,10 @@ def main():
     SHARED_EXP = args.shared_expert
     if args.nh:
         NH = args.nh
+    if args.nkv:
+        NKV = args.nkv
+    if args.ctx:
+        CTX = args.ctx
     if args.d:
         D = args.d
     HEAD_DIM = args.hd if args.hd else D // NH
