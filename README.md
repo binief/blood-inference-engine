@@ -94,7 +94,10 @@ curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 - **Sampler**: greedy / temperature / top-k / top-p / repeat-penalty
   (bounded candidate heap — no 150k sort per token).
 - **Server**: `GET /health`, `POST /v1/completions`,
-  `POST /v1/chat/completions` (ChatML), OpenAI-shaped JSON.
+  `POST /v1/chat/completions` (ChatML, full message history),
+  OpenAI-shaped JSON + **SSE streaming** (`stream:true` → per-token
+  `chat.completion.chunk`/`text_completion.chunk` events ending with
+  `[DONE]`; client disconnect aborts generation).
 - **Blood-ready ABI**: `bood_open / bood_generate / bood_model_info /
   bood_close` in `libbood.so` (see `src/bood.h`), tested via ctypes.
 
@@ -110,9 +113,11 @@ curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
   fall back to per-token matvecs inside `bood_matmat`. Still well
   short of llama.cpp's pp128 — token-vectorized matmat kernels are
   future work.
-- **Server is single-flight**: one generation at a time (no continuous
-  batching), `stream:true` gets a complete JSON body, chat history is
-  flattened to system + last user message.
+- **Server is single-flight**: one generation at a time (requests
+  queue on the accept loop; no continuous batching yet). Streaming
+  and multi-turn chat work, but there is no per-session KV reuse —
+  each request re-evaluates its prompt (clients resend history, so
+  this is just a speed cost on long histories).
 - **Pre-tokenizer is an approximation** of the Qwen2/GPT-4 regex:
   token boundaries can differ on exotic inputs (token ids are still
   valid model tokens).
@@ -169,7 +174,8 @@ are coherent (see TL;DR commands).
 5. **GPU backends**: CUDA first (design + reference kernels in
    [`gpu/`](gpu/README.md)), then Vulkan; `--gpu-layers` hybrid split.
 6. **Blood front-end** completion (CLI/server in Blood over the C ABI),
-   then server streaming + continuous batching, KV-cache quantization,
+   then server continuous batching (streaming + multi-turn chat
+   already done), KV-cache quantization,
    speculative decoding.
 
 ## Layout
