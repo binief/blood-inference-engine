@@ -19,6 +19,7 @@
  * remaining tokens.
  */
 #include "bood.h"
+#include "iq_tables.h" /* IQ grid/codebook tables (ggml format constants) */
 
 #include <math.h>
 #include <stdatomic.h>
@@ -64,6 +65,11 @@ int bood_ggml_block_size(uint32_t type) {
     case BOOD_GGML_Q4_K: return 256;
     case 13 /*Q5_K*/: return 256;
     case BOOD_GGML_Q6_K: return 256;
+    case BOOD_GGML_IQ4_NL: return 32;
+    case BOOD_GGML_IQ2_XXS: case BOOD_GGML_IQ2_XS: case BOOD_GGML_IQ2_S:
+    case BOOD_GGML_IQ3_XXS: case BOOD_GGML_IQ3_S:
+    case BOOD_GGML_IQ1_S: case BOOD_GGML_IQ1_M: case BOOD_GGML_IQ4_XS:
+        return 256;
     default: return 0;
     }
 }
@@ -82,6 +88,15 @@ int bood_ggml_type_size(uint32_t type) {
     case BOOD_GGML_Q4_K: return 144;
     case 13: return 176;  /* Q5_K */
     case BOOD_GGML_Q6_K: return 210;
+    case BOOD_GGML_IQ4_NL: return 18;   /* 32 elems */
+    case BOOD_GGML_IQ2_XXS: return 66;  /* 256 elems */
+    case BOOD_GGML_IQ2_XS: return 74;
+    case BOOD_GGML_IQ2_S: return 82;
+    case BOOD_GGML_IQ3_XXS: return 98;
+    case BOOD_GGML_IQ3_S: return 110;
+    case BOOD_GGML_IQ1_S: return 50;
+    case BOOD_GGML_IQ1_M: return 56;
+    case BOOD_GGML_IQ4_XS: return 136;
     default: return 0;
     }
 }
@@ -93,6 +108,9 @@ bool bood_ggml_supported(uint32_t type) {
     case BOOD_GGML_Q8_0:
     case BOOD_GGML_Q2_K: case BOOD_GGML_Q3_K:
     case BOOD_GGML_Q4_K: case BOOD_GGML_Q5_K: case BOOD_GGML_Q6_K:
+    case BOOD_GGML_IQ2_XXS: case BOOD_GGML_IQ2_XS: case BOOD_GGML_IQ2_S:
+    case BOOD_GGML_IQ3_XXS: case BOOD_GGML_IQ3_S: case BOOD_GGML_IQ4_NL:
+    case BOOD_GGML_IQ4_XS: case BOOD_GGML_IQ1_S: case BOOD_GGML_IQ1_M:
         return true;
     default: return false;
     }
@@ -355,6 +373,248 @@ void bood_dequant_row(const bood_tensor_t *w, uint64_t row,
                         }
                     }
                 }
+            }
+        }
+        for (uint64_t i = nb * 256; i < ncol; i++) out[i] = 0.0f;
+        return; }
+    /* ---- IQ quants: scalar dequant (ggml dequantize_row_* semantics).
+       These run through matvec_scalar / per-token matmat fallback;
+       vectorized kernels are future work. ---- */
+    case BOOD_GGML_IQ4_NL: {
+        uint64_t nb = ncol / 32;
+        const uint8_t *r = base + row * nb * 18;
+        for (uint64_t b = 0; b < nb; b++) {
+            const uint8_t *blk = r + b * 18;
+            float d = rd_f16(blk);
+            const uint8_t *qs = blk + 2;
+            float *o = out + b * 32;
+            for (int j = 0; j < 16; j++) {
+                o[j] = d * (float)bood_kvalues_iq4nl[qs[j] & 0xf];
+                o[j + 16] = d * (float)bood_kvalues_iq4nl[qs[j] >> 4];
+            }
+        }
+        for (uint64_t i = nb * 32; i < ncol; i++) out[i] = 0.0f;
+        return; }
+    case BOOD_GGML_IQ4_XS: {
+        uint64_t nb = ncol / 256;
+        const uint8_t *r = base + row * nb * 136;
+        for (uint64_t b = 0; b < nb; b++) {
+            const uint8_t *blk = r + b * 136;
+            float d = rd_f16(blk);
+            uint16_t sh; memcpy(&sh, blk + 2, 2);
+            const uint8_t *sl = blk + 4, *qs = blk + 8;
+            float *o = out + b * 256;
+            for (int ib = 0; ib < 8; ib++) {
+                int ls = (int)((sl[ib / 2] >> (4 * (ib % 2))) & 0xf) |
+                         (int)(((sh >> (2 * ib)) & 3) << 4);
+                float dl = d * (float)(ls - 32);
+                for (int j = 0; j < 16; j++) {
+                    o[j] = dl * (float)bood_kvalues_iq4nl[qs[j] & 0xf];
+                    o[j + 16] = dl * (float)bood_kvalues_iq4nl[qs[j] >> 4];
+                }
+                o += 32; qs += 16;
+            }
+        }
+        for (uint64_t i = nb * 256; i < ncol; i++) out[i] = 0.0f;
+        return; }
+    case BOOD_GGML_IQ2_XXS: {
+        uint64_t nb = ncol / 256;
+        const uint8_t *r = base + row * nb * 66;
+        for (uint64_t b = 0; b < nb; b++) {
+            const uint8_t *blk = r + b * 66;
+            float d = rd_f16(blk);
+            const uint8_t *qs = blk + 2;
+            float *o = out + b * 256;
+            for (int ib = 0; ib < 8; ib++) {
+                uint32_t a0, a1;
+                memcpy(&a0, qs + 8 * ib, 4);
+                memcpy(&a1, qs + 8 * ib + 4, 4);
+                float db = d * (0.5f + (float)(a1 >> 28)) * 0.25f;
+                for (int l = 0; l < 4; l++) {
+                    const uint8_t *grid = (const uint8_t *)(bood_iq2xxs_grid + ((a0 >> (8 * l)) & 0xff));
+                    uint8_t signs = bood_ksigns_iq2xs[(a1 >> (7 * l)) & 127];
+                    for (int j = 0; j < 8; j++)
+                        o[j] = db * (float)grid[j] *
+                               (signs & bood_kmask_iq2xs[j] ? -1.0f : 1.0f);
+                    o += 8;
+                }
+            }
+        }
+        for (uint64_t i = nb * 256; i < ncol; i++) out[i] = 0.0f;
+        return; }
+    case BOOD_GGML_IQ2_XS: {
+        uint64_t nb = ncol / 256;
+        const uint8_t *r = base + row * nb * 74;
+        for (uint64_t b = 0; b < nb; b++) {
+            const uint8_t *blk = r + b * 74;
+            float d = rd_f16(blk);
+            const uint8_t *qs = blk + 2, *scales = blk + 66;
+            float *o = out + b * 256;
+            for (int ib = 0; ib < 8; ib++) {
+                float db[2];
+                db[0] = d * (0.5f + (float)(scales[ib] & 0xf)) * 0.25f;
+                db[1] = d * (0.5f + (float)(scales[ib] >> 4)) * 0.25f;
+                for (int l = 0; l < 4; l++) {
+                    uint16_t q; memcpy(&q, qs + 8 * ib + 2 * l, 2);
+                    const uint8_t *grid = (const uint8_t *)(bood_iq2xs_grid + (q & 511));
+                    uint8_t signs = bood_ksigns_iq2xs[q >> 9];
+                    for (int j = 0; j < 8; j++)
+                        o[j] = db[l / 2] * (float)grid[j] *
+                               (signs & bood_kmask_iq2xs[j] ? -1.0f : 1.0f);
+                    o += 8;
+                }
+            }
+        }
+        for (uint64_t i = nb * 256; i < ncol; i++) out[i] = 0.0f;
+        return; }
+    case BOOD_GGML_IQ2_S: {
+        uint64_t nb = ncol / 256;
+        const uint8_t *r = base + row * nb * 82;
+        for (uint64_t b = 0; b < nb; b++) {
+            const uint8_t *blk = r + b * 82;
+            float d = rd_f16(blk);
+            const uint8_t *qs = blk + 2, *qh = blk + 66, *scales = blk + 74;
+            const uint8_t *signs = qs + 32;
+            float *o = out + b * 256;
+            for (int ib = 0; ib < 8; ib++) {
+                float db[2];
+                db[0] = d * (0.5f + (float)(scales[ib] & 0xf)) * 0.25f;
+                db[1] = d * (0.5f + (float)(scales[ib] >> 4)) * 0.25f;
+                for (int l = 0; l < 4; l++) {
+                    const uint8_t *grid = (const uint8_t *)(bood_iq2s_grid +
+                        (qs[l] | ((qh[ib] << (8 - 2 * l)) & 0x300)));
+                    for (int j = 0; j < 8; j++)
+                        o[j] = db[l / 2] * (float)grid[j] *
+                               (signs[l] & bood_kmask_iq2xs[j] ? -1.0f : 1.0f);
+                    o += 8;
+                }
+                qs += 4; signs += 4;
+            }
+        }
+        for (uint64_t i = nb * 256; i < ncol; i++) out[i] = 0.0f;
+        return; }
+    case BOOD_GGML_IQ3_XXS: {
+        uint64_t nb = ncol / 256;
+        const uint8_t *r = base + row * nb * 98;
+        for (uint64_t b = 0; b < nb; b++) {
+            const uint8_t *blk = r + b * 98;
+            float d = rd_f16(blk);
+            const uint8_t *qs = blk + 2;
+            const uint8_t *sas = qs + 64;
+            float *o = out + b * 256;
+            for (int ib = 0; ib < 8; ib++) {
+                uint32_t aux; memcpy(&aux, sas + 4 * ib, 4);
+                float db = d * (0.5f + (float)(aux >> 28)) * 0.5f;
+                for (int l = 0; l < 4; l++) {
+                    uint8_t signs = bood_ksigns_iq2xs[(aux >> (7 * l)) & 127];
+                    const uint8_t *g1 = (const uint8_t *)(bood_iq3xxs_grid + qs[2 * l]);
+                    const uint8_t *g2 = (const uint8_t *)(bood_iq3xxs_grid + qs[2 * l + 1]);
+                    for (int j = 0; j < 4; j++) {
+                        o[j] = db * (float)g1[j] *
+                               (signs & bood_kmask_iq2xs[j] ? -1.0f : 1.0f);
+                        o[j + 4] = db * (float)g2[j] *
+                                   (signs & bood_kmask_iq2xs[j + 4] ? -1.0f : 1.0f);
+                    }
+                    o += 8;
+                }
+                qs += 8;
+            }
+        }
+        for (uint64_t i = nb * 256; i < ncol; i++) out[i] = 0.0f;
+        return; }
+    case BOOD_GGML_IQ3_S: {
+        uint64_t nb = ncol / 256;
+        const uint8_t *r = base + row * nb * 110;
+        for (uint64_t b = 0; b < nb; b++) {
+            const uint8_t *blk = r + b * 110;
+            float d = rd_f16(blk);
+            const uint8_t *qs = blk + 2, *qh = blk + 66, *signs = blk + 74,
+                          *scales = blk + 106;
+            float *o = out + b * 256;
+            for (int ib = 0; ib < 8; ib += 2) {
+                float db1 = d * (1.0f + 2.0f * (float)(scales[ib / 2] & 0xf));
+                float db2 = d * (1.0f + 2.0f * (float)(scales[ib / 2] >> 4));
+                for (int half = 0; half < 2; half++) {
+                    float db = half ? db2 : db1;
+                    const uint8_t *qhb = qh + half;
+                    for (int l = 0; l < 4; l++) {
+                        const uint8_t *g1 = (const uint8_t *)(bood_iq3s_grid +
+                            (qs[2 * l] | ((qhb[0] << (8 - 2 * l)) & 256)));
+                        const uint8_t *g2 = (const uint8_t *)(bood_iq3s_grid +
+                            (qs[2 * l + 1] | ((qhb[0] << (7 - 2 * l)) & 256)));
+                        for (int j = 0; j < 4; j++) {
+                            o[j] = db * (float)g1[j] *
+                                   (signs[l] & bood_kmask_iq2xs[j] ? -1.0f : 1.0f);
+                            o[j + 4] = db * (float)g2[j] *
+                                       (signs[l] & bood_kmask_iq2xs[j + 4] ? -1.0f : 1.0f);
+                        }
+                        o += 8;
+                    }
+                    qs += 8; signs += 4;
+                }
+                qh += 2;
+            }
+        }
+        for (uint64_t i = nb * 256; i < ncol; i++) out[i] = 0.0f;
+        return; }
+    case BOOD_GGML_IQ1_S: {
+        uint64_t nb = ncol / 256;
+        const uint8_t *r = base + row * nb * 50;
+        for (uint64_t b = 0; b < nb; b++) {
+            const uint8_t *blk = r + b * 50;
+            float d = rd_f16(blk);
+            const uint8_t *qs = blk + 2;
+            const uint16_t *qh = (const uint16_t *)(blk + 34);
+            float *o = out + b * 256;
+            for (int ib = 0; ib < 8; ib++) {
+                uint16_t qh16; memcpy(&qh16, &qh[ib], 2);
+                float dl = d * (float)(2 * ((qh16 >> 12) & 7) + 1);
+                float delta = (qh16 & 0x8000) ? -0.125f : 0.125f;
+                for (int l = 0; l < 4; l++) {
+                    const int8_t *grid = (const int8_t *)(bood_iq1s_grid +
+                        (qs[l] | (((qh16 >> (3 * l)) & 7) << 8)));
+                    for (int j = 0; j < 8; j++) o[j] = dl * ((float)grid[j] + delta);
+                    o += 8;
+                }
+                qs += 4;
+            }
+        }
+        for (uint64_t i = nb * 256; i < ncol; i++) out[i] = 0.0f;
+        return; }
+    case BOOD_GGML_IQ1_M: {
+        uint64_t nb = ncol / 256;
+        const uint8_t *r = base + row * nb * 56;
+        for (uint64_t b = 0; b < nb; b++) {
+            const uint8_t *blk = r + b * 56;
+            const uint8_t *qs = blk, *qh = blk + 32;
+            const uint16_t *sc = (const uint16_t *)(blk + 48);
+            uint16_t scv[4];
+            for (int i = 0; i < 4; i++) memcpy(&scv[i], &sc[i], 2);
+            uint16_t scale_bits = (uint16_t)((scv[0] >> 12) |
+                ((scv[1] >> 8) & 0x00f0) | ((scv[2] >> 4) & 0x0f00) |
+                (scv[3] & 0xf000));
+            float d = bood_fp16_to_f32(scale_bits);
+            float *o = out + b * 256;
+            for (int ib = 0; ib < 8; ib++) {
+                float dl1 = d * (float)(2 * ((scv[ib / 2] >> (6 * (ib % 2))) & 7) + 1);
+                float dl2 = d * (float)(2 * ((scv[ib / 2] >> (6 * (ib % 2) + 3)) & 7) + 1);
+                uint16_t idx[4];
+                idx[0] = (uint16_t)(qs[0] | ((qh[0] << 8) & 0x700));
+                idx[1] = (uint16_t)(qs[1] | ((qh[0] << 4) & 0x700));
+                idx[2] = (uint16_t)(qs[2] | ((qh[1] << 8) & 0x700));
+                idx[3] = (uint16_t)(qs[3] | ((qh[1] << 4) & 0x700));
+                float delta[4];
+                delta[0] = (qh[0] & 0x08) ? -0.125f : 0.125f;
+                delta[1] = (qh[0] & 0x80) ? -0.125f : 0.125f;
+                delta[2] = (qh[1] & 0x08) ? -0.125f : 0.125f;
+                delta[3] = (qh[1] & 0x80) ? -0.125f : 0.125f;
+                for (int l = 0; l < 4; l++) {
+                    const int8_t *grid = (const int8_t *)(bood_iq1s_grid + idx[l]);
+                    float dl = l < 2 ? dl1 : dl2;
+                    for (int j = 0; j < 8; j++) o[j] = dl * ((float)grid[j] + delta[l]);
+                    o += 8;
+                }
+                qs += 4; qh += 2;
             }
         }
         for (uint64_t i = nb * 256; i < ncol; i++) out[i] = 0.0f;

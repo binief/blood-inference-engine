@@ -21,7 +21,15 @@ N_EXPERT, N_EXPERT_USED, SHARED_EXP = 0, 2, False  # --moe N / --moe-used K / --
 HEAD_DIM = D // NH
 T_F32, T_F16, T_Q4_0, T_Q4_1, T_Q5_0, T_Q5_1, T_Q8_0 = 0, 1, 2, 3, 6, 7, 8
 T_Q2_K, T_Q3_K, T_Q4_K, T_Q5_K, T_Q6_K = 10, 11, 12, 13, 14
+T_IQ2_XXS, T_IQ2_XS, T_IQ3_XXS, T_IQ1_S = 16, 17, 18, 19
+T_IQ4_NL, T_IQ3_S, T_IQ2_S, T_IQ4_XS, T_IQ1_M = 20, 21, 22, 23, 29
 K_QUANTS = ("q2_k", "q3_k", "q4_k", "q5_k", "q6_k")
+IQ_SUPER = ("iq2_xxs", "iq2_xs", "iq2_s", "iq3_xxs", "iq3_s",
+            "iq1_s", "iq1_m", "iq4_xs")  # 256-elem super-blocks
+IQ_RANDOM = {"iq2_xxs": T_IQ2_XXS, "iq2_xs": T_IQ2_XS, "iq3_xxs": T_IQ3_XXS,
+             "iq3_s": T_IQ3_S, "iq1_s": T_IQ1_S, "iq1_m": T_IQ1_M}
+
+import iq_tables as _iq  # noqa: E402  (ggml grid/codebook tables)
 
 
 def byte_to_unicode():
@@ -289,6 +297,117 @@ def quantize_q2_k(w):
     return out.tobytes()
 
 
+def _nearest_nibbles_iq4(blocks32, d):
+    """blocks32 (..., 32) -> (idx (...,32) nearest kvalues_iq4nl under d)."""
+    tab = _iq.kvalues_iq4nl.astype(np.float32)
+    err = np.abs(blocks32[..., None] - d[..., None, None] * tab)
+    return np.argmin(err, axis=-1).astype(np.uint8)
+
+
+def quantize_iq4_nl(w):
+    rows, cols = w.shape
+    blk = w.reshape(-1, 32)
+    amax = np.max(np.abs(blk), axis=1)
+    d = (amax / 127.0).astype(np.float16).astype(np.float32)
+    d = np.where(d == 0, np.float16(1e-4).astype(np.float32), d)
+    idx = _nearest_nibbles_iq4(blk, d)
+    qs = idx[:, :16] | (idx[:, 16:] << 4)
+    out = np.empty((len(blk), 18), dtype=np.uint8)
+    out[:, 0:2] = np.asarray(d, dtype="<f2").view(np.uint8).reshape(-1, 2)
+    out[:, 2:18] = qs
+    return out.reshape(rows, cols // 32, 18).tobytes()
+
+
+def quantize_iq4_xs(w):
+    rows, cols = w.shape
+    sb = w.reshape(-1, 256)
+    tab = _iq.kvalues_iq4nl.astype(np.float32)
+    amax = np.max(np.abs(sb), axis=1)
+    d = (amax / (31.0 * 113.0)).astype(np.float16).astype(np.float32)
+    d = np.where(d == 0, np.float16(1e-4).astype(np.float32), d)
+    out = np.zeros((len(sb), 136), dtype=np.uint8)
+    out[:, 0:2] = np.asarray(d, dtype="<f2").view(np.uint8).reshape(-1, 2)
+    scales_h = np.zeros(len(sb), dtype=np.uint32)
+    scales_l = np.zeros((len(sb), 4), dtype=np.uint8)
+    qs_all = np.zeros((len(sb), 128), dtype=np.uint8)
+    sub = sb.reshape(-1, 8, 32)
+    for ib in range(8):
+        blk = sub[:, ib]                       # (nsb, 32)
+        best_err = np.full(len(sb), np.inf)
+        best_idx = np.zeros((len(sb), 32), dtype=np.uint8)
+        best_ls = np.zeros(len(sb), dtype=np.int32)
+        for ls in range(64):
+            dl = d * (ls - 32)
+            idx = _nearest_nibbles_iq4(blk, dl)
+            err = np.sum((blk - dl[:, None] *
+                          tab[idx].astype(np.float32)) ** 2, axis=1)
+            m = err < best_err
+            best_err[m], best_idx[m], best_ls[m] = err[m], idx[m], ls
+        qs_all[:, ib * 16:(ib + 1) * 16] = best_idx[:, :16] | (best_idx[:, 16:] << 4)
+        scales_l[:, ib // 2] |= (best_ls & 0xF).astype(np.uint8) << (4 * (ib % 2))
+        scales_h |= ((best_ls >> 4) & 3).astype(np.uint32) << (2 * ib)
+    out[:, 2:4] = scales_h.astype("<u2").view(np.uint8).reshape(-1, 2)
+    out[:, 4:8] = scales_l
+    out[:, 8:136] = qs_all
+    return out.reshape(rows, cols // 256, 136).tobytes()
+
+
+def quantize_iq2_s(w):
+    rows, cols = w.shape
+    sb = w.reshape(-1, 256)
+    grids = _iq.iq2s_grid_bytes.astype(np.float32)      # (1024, 8)
+    gnorm2 = np.sum(grids ** 2, axis=1)                  # (1024,)
+    gmax = float(grids.max())
+    amax = np.max(np.abs(sb), axis=1)
+    d = (amax / (0.25 * 15.5 * gmax)).astype(np.float16).astype(np.float32)
+    d = np.where(d == 0, np.float16(1e-4).astype(np.float32), d)
+    groups = sb.reshape(-1, 8, 4, 8)                     # (nsb, ib32, l, 8)
+    # per (nsb, ib32, half): choose nibble s so dl*gmax ~ half amax
+    half = groups.reshape(-1, 8, 2, 2, 8)                # (nsb, ib32, half, lg, 8)
+    hamax = np.max(np.abs(half), axis=(3, 4))            # (nsb, ib32, half)
+    s_est = np.clip(np.round(hamax / (d[:, None, None] * 0.25 * gmax)
+                             - 0.5), 0, 15).astype(np.int32)
+    dl = d[:, None, None] * (0.5 + s_est) * 0.25         # (nsb, ib32, half)
+    dl_g = np.repeat(dl, 2, axis=2).reshape(-1, 8, 4)    # (nsb, ib32, l)
+    tgt = np.abs(groups) / dl_g[..., None]               # (nsb, ib32, l, 8)
+    flat_t = tgt.reshape(-1, 8)
+    scores = flat_t @ grids.T                            # (ngroups, 1024)
+    err = -2.0 * scores + gnorm2[None, :]
+    gidx = np.argmin(err, axis=1).reshape(tgt.shape[:-1])  # (nsb, ib32, l)
+    signb = np.sum((groups < 0).astype(np.uint8) << np.arange(8), axis=-1)
+    out = np.zeros((len(sb), 82), dtype=np.uint8)
+    out[:, 0:2] = np.asarray(d, dtype="<f2").view(np.uint8).reshape(-1, 2)
+    qs = out[:, 2:66]
+    qs[:, :32] = (gidx & 0xFF).astype(np.uint8).reshape(len(sb), 32)
+    qs[:, 32:64] = signb.astype(np.uint8).reshape(len(sb), 32)
+    qh = np.zeros((len(sb), 8), dtype=np.uint8)
+    for l in range(4):
+        qh |= (((gidx[:, :, l] >> 8) & 3).astype(np.uint8) << (2 * l))
+    out[:, 66:74] = qh
+    slo = s_est[:, :, 0].astype(np.uint8)
+    shi = s_est[:, :, 1].astype(np.uint8)
+    out[:, 74:82] = slo | (shi << 4)
+    return out.reshape(rows, cols // 256, 82).tobytes()
+
+
+def quantize_iq_random(w, q, rng):
+    """Valid-format blocks with constrained scales (garbage values):
+    exercises the dequant path; engine vs reference must still agree."""
+    rows, cols = w.shape
+    bsz = {"iq2_xxs": 66, "iq2_xs": 74, "iq3_xxs": 98, "iq3_s": 110,
+           "iq1_s": 50, "iq1_m": 56}[q]
+    nblk = rows * (cols // 256)
+    out = rng.integers(0, 256, size=(nblk, bsz), dtype=np.uint8)
+    if q == "iq1_m":
+        # assembled fp16 scale := 0.03, dl nibbles := 0
+        s_bits = int(np.float16(0.03).view(np.uint16))
+        sc = [((s_bits >> (4 * i)) & 0xF) << 12 for i in range(4)]
+        out[:, 48:56] = np.asarray(sc, dtype="<u2").view(np.uint8).reshape(1, 8)
+    else:
+        out[:, 0:2] = np.asarray([0.02], dtype="<f2").view(np.uint8)
+    return out.reshape(rows, cols // 256, bsz).tobytes()
+
+
 def build_tensors(rng, quant):
     tensors = []
 
@@ -300,6 +419,10 @@ def build_tensors(rng, quant):
         # Like real GGUF converters: K-quants need cols % 256 == 0,
         # other rows fall back to Q8_0.
         if q in K_QUANTS and w.shape[1] % 256 != 0:
+            q = "q8_0"
+        if q in IQ_SUPER and w.shape[1] % 256 != 0:
+            q = "q8_0"
+        if q == "iq4_nl" and w.shape[1] % 32 != 0:
             q = "q8_0"
         if q == "f32":
             return T_F32, w.astype("<f4").tobytes()
@@ -325,6 +448,14 @@ def build_tensors(rng, quant):
             return T_Q3_K, quantize_q3_k(w)
         if q == "q2_k":
             return T_Q2_K, quantize_q2_k(w)
+        if q == "iq4_nl":
+            return T_IQ4_NL, quantize_iq4_nl(w)
+        if q == "iq4_xs":
+            return T_IQ4_XS, quantize_iq4_xs(w)
+        if q == "iq2_s":
+            return T_IQ2_S, quantize_iq2_s(w)
+        if q in IQ_RANDOM:
+            return IQ_RANDOM[q], quantize_iq_random(w, q, rng)
         raise ValueError(q)
 
     def add_mat(name, w):
@@ -481,7 +612,9 @@ def write_gguf(path, tensors, tokens, types):
 def main():
     global D, FF, HEAD_DIM, NH, ARCH, QK_NORM, N_EXPERT, N_EXPERT_USED, SHARED_EXP
     ap = argparse.ArgumentParser()
-    ap.add_argument("--quant", choices=["f32", "f16", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1"] + list(K_QUANTS),
+    ap.add_argument("--quant", choices=["f32", "f16", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1"] + list(K_QUANTS) +
+                    ["iq4_nl", "iq4_xs", "iq2_s", "iq2_xxs", "iq2_xs",
+                     "iq3_xxs", "iq3_s", "iq1_s", "iq1_m"],
                     default="f32")
     ap.add_argument("--arch", choices=["qwen2", "qwen3", "llama"], default="qwen2",
                     help="architecture string (llama -> AUTO interleaved RoPE)")

@@ -31,6 +31,17 @@ enum {
     BOOD_GGML_Q4_K = 12,
     BOOD_GGML_Q5_K = 13,
     BOOD_GGML_Q6_K = 14,
+    /* IQ quants (ggml-common.h layouts). IQ2_M/Q3_M/... "M" files are
+       mixes of these block types (no IQ2_M tensor type exists). */
+    BOOD_GGML_IQ2_XXS = 16,
+    BOOD_GGML_IQ2_XS  = 17,
+    BOOD_GGML_IQ3_XXS = 18,
+    BOOD_GGML_IQ1_S   = 19,
+    BOOD_GGML_IQ4_NL  = 20,
+    BOOD_GGML_IQ3_S   = 21,
+    BOOD_GGML_IQ2_S   = 22,
+    BOOD_GGML_IQ4_XS  = 23,
+    BOOD_GGML_IQ1_M   = 29,
 };
 
 /* ---- strings pointing into the mmap'ed file (not NUL-terminated) ---- */
