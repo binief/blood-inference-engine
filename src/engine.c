@@ -177,6 +177,69 @@ static inline void silu_mul(const float *gate, const float *up,
 #endif
 }
 
+/* ---- MoE routing (llama.cpp build_moe_ffn semantics, softmax gating) ----
+   probs = softmax(router logits over ALL experts); top-k experts by
+   prob; weights = probs[topk] renormalized (divided by their sum,
+   clamped below at 6.1e-5 like ggml) × expert_w_scale. */
+static void moe_route(bood_session_t *s, const bood_layer_t *L,
+                      const float *x_norm) {
+    bood_model_t *m = s->model;
+    bood_matvec(L->ffn_gate_inp, x_norm, s->moe_logits);
+    float mx = s->moe_logits[0];
+    for (uint32_t e = 1; e < m->n_expert; e++)
+        if (s->moe_logits[e] > mx) mx = s->moe_logits[e];
+    float sum = 0.0f;
+    for (uint32_t e = 0; e < m->n_expert; e++) {
+        s->moe_logits[e] = expf(s->moe_logits[e] - mx);
+        sum += s->moe_logits[e];
+    }
+    float inv = 1.0f / sum;
+    for (uint32_t e = 0; e < m->n_expert; e++) s->moe_logits[e] *= inv;
+    uint32_t used = m->n_expert_used < m->n_expert ? m->n_expert_used
+                                                   : m->n_expert;
+    float wsum = 0.0f;
+    for (uint32_t k = 0; k < used; k++) {
+        uint32_t best = 0;
+        float bv = -1.0f;
+        for (uint32_t e = 0; e < m->n_expert; e++)
+            if (s->moe_logits[e] > bv) { bv = s->moe_logits[e]; best = e; }
+        s->moe_idx[k] = (int32_t)best;
+        s->moe_w[k] = bv;
+        wsum += bv;
+        s->moe_logits[best] = -1.0f; /* mask out for the next pick */
+    }
+    if (wsum < 6.103515625e-5f) wsum = 6.103515625e-5f;
+    float sc = m->expert_w_scale / wsum;
+    for (uint32_t k = 0; k < used; k++) s->moe_w[k] *= sc;
+}
+
+/* acc += Σ_k w_k · down_e(silu(gate_e(x)) ⊙ up_e(x)) over the routed
+   experts, plus the shared expert (weight 1) when present. acc is not
+   zeroed here. gate/up/mid are n_ff caller scratch; moe_tmp internal. */
+static void moe_ffn_accum(bood_session_t *s, const bood_layer_t *L,
+                          const float *x_norm, float *acc,
+                          float *gate, float *up, float *mid) {
+    bood_model_t *m = s->model;
+    uint32_t used = m->n_expert_used < m->n_expert ? m->n_expert_used
+                                                   : m->n_expert;
+    for (uint32_t k = 0; k < used; k++) {
+        uint32_t e = (uint32_t)s->moe_idx[k];
+        bood_matvec_expert(L->ffn_gate_exps, e, x_norm, gate);
+        bood_matvec_expert(L->ffn_up_exps, e, x_norm, up);
+        silu_mul(gate, up, mid, m->n_ff);
+        bood_matvec_expert(L->ffn_down_exps, e, mid, s->moe_tmp);
+        float w = s->moe_w[k];
+        for (uint32_t i = 0; i < m->n_embd; i++) acc[i] += w * s->moe_tmp[i];
+    }
+    if (L->ffn_gate_shexp && L->ffn_up_shexp && L->ffn_down_shexp) {
+        bood_matvec(L->ffn_gate_shexp, x_norm, gate);
+        bood_matvec(L->ffn_up_shexp, x_norm, up);
+        silu_mul(gate, up, mid, m->n_ff);
+        bood_matvec(L->ffn_down_shexp, mid, s->moe_tmp);
+        for (uint32_t i = 0; i < m->n_embd; i++) acc[i] += s->moe_tmp[i];
+    }
+}
+
 static void rmsnorm(const float *x, const float *w, float *out, uint32_t n, float eps) {
     float ss = 0.0f;
 #if defined(__AVX2__) && defined(__FMA__)
@@ -300,6 +363,12 @@ bood_session_t *bood_session_new(bood_model_t *m, uint32_t n_ctx,
     s->bff_gate = (float *)malloc((size_t)bc * m->n_ff * sizeof(float));
     s->bff_up = (float *)malloc((size_t)bc * m->n_ff * sizeof(float));
     s->bff_mid = (float *)malloc((size_t)bc * m->n_ff * sizeof(float));
+    if (m->n_expert > 0) {
+        s->moe_logits = (float *)malloc((size_t)m->n_expert * sizeof(float));
+        s->moe_w = (float *)malloc((size_t)m->n_expert_used * sizeof(float));
+        s->moe_idx = (int32_t *)malloc((size_t)m->n_expert_used * sizeof(int32_t));
+        s->moe_tmp = (float *)malloc((size_t)m->n_embd * sizeof(float));
+    }
     if (half > 0) {
         s->rope_inv_freq = (float *)malloc(half * sizeof(float));
         s->rope_cos = (float *)malloc((size_t)bc * half * sizeof(float));
@@ -317,6 +386,8 @@ bood_session_t *bood_session_new(bood_model_t *m, uint32_t n_ctx,
         !s->attn || !s->attn_scores || !s->ff_gate || !s->ff_up || !s->ff_mid ||
         !s->logits || !s->bx || !s->bx_norm || !s->bq || !s->bk || !s->bv ||
         !s->battn || !s->bff_gate || !s->bff_up || !s->bff_mid ||
+        (m->n_expert > 0 && (!s->moe_logits || !s->moe_w || !s->moe_idx ||
+                             !s->moe_tmp)) ||
         (half > 0 && (!s->rope_inv_freq || !s->rope_cos || !s->rope_sin))) {
         snprintf(errbuf, errcap, "out of memory allocating session (ctx=%u)", n_ctx);
         bood_session_free(s);
@@ -330,6 +401,7 @@ void bood_session_free(bood_session_t *s) {
     free(s->kv_k); free(s->kv_v);
     free(s->kv_kq); free(s->kv_vq); free(s->kv_ks); free(s->kv_vs);
     free(s->k_deq); free(s->v_deq); free(s->blogits);
+    free(s->moe_logits); free(s->moe_w); free(s->moe_idx); free(s->moe_tmp);
     free(s->x); free(s->x_norm); free(s->q); free(s->k); free(s->v);
     free(s->attn); free(s->attn_scores);
     free(s->ff_gate); free(s->ff_up); free(s->ff_mid); free(s->logits);
@@ -510,18 +582,28 @@ int bood_eval_token(bood_session_t *s, int32_t token, uint32_t pos,
         for (uint32_t i = 0; i < n_embd; i++) s->x[i] += s->q[i];
         PROF_REC(s, BOOD_P_GLUE);
 
-        /* ---- feed-forward (SwiGLU) ---- */
+        /* ---- feed-forward (SwiGLU / MoE) ---- */
         rmsnorm(s->x, (const float *)L->ffn_norm->data, s->x_norm, n_embd, m->rms_eps);
         PROF_REC(s, BOOD_P_NORM);
-        bood_matvec(L->ffn_gate, s->x_norm, s->ff_gate);
-        bood_matvec(L->ffn_up, s->x_norm, s->ff_up);
-        PROF_REC(s, BOOD_P_MATMUL);
-        silu_mul(s->ff_gate, s->ff_up, s->ff_mid, m->n_ff);
-        PROF_REC(s, BOOD_P_GLUE);
-        bood_matvec(L->ffn_down, s->ff_mid, s->q); /* reuse dead q buffer */
-        PROF_REC(s, BOOD_P_MATMUL);
-        for (uint32_t i = 0; i < n_embd; i++) s->x[i] += s->q[i];
-        PROF_REC(s, BOOD_P_GLUE);
+        if (L->ffn_gate_inp) {
+            moe_route(s, L, s->x_norm);
+            memset(s->q, 0, n_embd * sizeof(float));
+            moe_ffn_accum(s, L, s->x_norm, s->q,
+                          s->ff_gate, s->ff_up, s->ff_mid);
+            PROF_REC(s, BOOD_P_MATMUL);
+            for (uint32_t i = 0; i < n_embd; i++) s->x[i] += s->q[i];
+            PROF_REC(s, BOOD_P_GLUE);
+        } else {
+            bood_matvec(L->ffn_gate, s->x_norm, s->ff_gate);
+            bood_matvec(L->ffn_up, s->x_norm, s->ff_up);
+            PROF_REC(s, BOOD_P_MATMUL);
+            silu_mul(s->ff_gate, s->ff_up, s->ff_mid, m->n_ff);
+            PROF_REC(s, BOOD_P_GLUE);
+            bood_matvec(L->ffn_down, s->ff_mid, s->q); /* reuse dead q buffer */
+            PROF_REC(s, BOOD_P_MATMUL);
+            for (uint32_t i = 0; i < n_embd; i++) s->x[i] += s->q[i];
+            PROF_REC(s, BOOD_P_GLUE);
+        }
     }
 
     rmsnorm(s->x, (const float *)m->output_norm->data, s->x_norm, n_embd, m->rms_eps);
@@ -666,28 +748,47 @@ static int eval_prompt_impl(bood_session_t *s, const int32_t *tokens,
                     s->bx[(size_t)t * n_embd + i] += s->bq[(size_t)t * n_embd + i];
             PROF_REC(s, BOOD_P_GLUE);
 
-            /* ---- feed-forward (SwiGLU) ---- */
+            /* ---- feed-forward (SwiGLU / MoE) ---- */
             for (uint32_t t = 0; t < T; t++)
                 rmsnorm(s->bx + (size_t)t * n_embd,
                         (const float *)L->ffn_norm->data,
                         s->bx_norm + (size_t)t * n_embd, n_embd, m->rms_eps);
             PROF_REC(s, BOOD_P_NORM);
-            bood_matmat(L->ffn_gate, s->bx_norm, s->bff_gate, T);
-            bood_matmat(L->ffn_up, s->bx_norm, s->bff_up, T);
-            PROF_REC(s, BOOD_P_MATMUL);
-            for (uint32_t t = 0; t < T; t++) {
-                const float *gate = s->bff_gate + (size_t)t * m->n_ff;
-                const float *up = s->bff_up + (size_t)t * m->n_ff;
-                float *mid = s->bff_mid + (size_t)t * m->n_ff;
-                silu_mul(gate, up, mid, m->n_ff);
+            if (L->ffn_gate_inp) {
+                /* per-token expert matvecs (correctness first; grouping
+                   tokens by expert is a later optimization) */
+                for (uint32_t t = 0; t < T; t++) {
+                    const float *xn = s->bx_norm + (size_t)t * n_embd;
+                    float *acc = s->bq + (size_t)t * n_embd;
+                    moe_route(s, L, xn);
+                    memset(acc, 0, n_embd * sizeof(float));
+                    moe_ffn_accum(s, L, xn, acc,
+                                  s->bff_gate + (size_t)t * m->n_ff,
+                                  s->bff_up + (size_t)t * m->n_ff,
+                                  s->bff_mid + (size_t)t * m->n_ff);
+                    for (uint32_t i = 0; i < n_embd; i++)
+                        s->bx[(size_t)t * n_embd + i] += acc[i];
+                }
+                PROF_REC(s, BOOD_P_MATMUL);
+                PROF_REC(s, BOOD_P_GLUE);
+            } else {
+                bood_matmat(L->ffn_gate, s->bx_norm, s->bff_gate, T);
+                bood_matmat(L->ffn_up, s->bx_norm, s->bff_up, T);
+                PROF_REC(s, BOOD_P_MATMUL);
+                for (uint32_t t = 0; t < T; t++) {
+                    const float *gate = s->bff_gate + (size_t)t * m->n_ff;
+                    const float *up = s->bff_up + (size_t)t * m->n_ff;
+                    float *mid = s->bff_mid + (size_t)t * m->n_ff;
+                    silu_mul(gate, up, mid, m->n_ff);
+                }
+                PROF_REC(s, BOOD_P_GLUE);
+                bood_matmat(L->ffn_down, s->bff_mid, s->bq, T);
+                PROF_REC(s, BOOD_P_MATMUL);
+                for (uint32_t t = 0; t < T; t++)
+                    for (uint32_t i = 0; i < n_embd; i++)
+                        s->bx[(size_t)t * n_embd + i] += s->bq[(size_t)t * n_embd + i];
+                PROF_REC(s, BOOD_P_GLUE);
             }
-            PROF_REC(s, BOOD_P_GLUE);
-            bood_matmat(L->ffn_down, s->bff_mid, s->bq, T);
-            PROF_REC(s, BOOD_P_MATMUL);
-            for (uint32_t t = 0; t < T; t++)
-                for (uint32_t i = 0; i < n_embd; i++)
-                    s->bx[(size_t)t * n_embd + i] += s->bq[(size_t)t * n_embd + i];
-            PROF_REC(s, BOOD_P_GLUE);
         }
 
         if (all_logits) {

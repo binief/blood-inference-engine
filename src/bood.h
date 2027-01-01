@@ -79,6 +79,12 @@ typedef struct {
     const bood_tensor_t *attn_norm, *attn_q, *attn_k, *attn_v, *attn_out;
     const bood_tensor_t *attn_q_norm, *attn_k_norm;          /* Qwen3: may be NULL */
     const bood_tensor_t *ffn_norm, *ffn_gate, *ffn_up, *ffn_down;
+    /* MoE (model n_expert > 0): router + stacked expert weights;
+       dense ffn_gate/up/down are NULL then. *_exps are 3D tensors
+       [in, out, n_expert]; the shexp trio (shared expert) is optional. */
+    const bood_tensor_t *ffn_gate_inp;
+    const bood_tensor_t *ffn_gate_exps, *ffn_up_exps, *ffn_down_exps;
+    const bood_tensor_t *ffn_gate_shexp, *ffn_up_shexp, *ffn_down_shexp;
     const bood_tensor_t *q_bias, *k_bias, *v_bias;           /* Qwen2: may be NULL */
 } bood_layer_t;
 
@@ -90,6 +96,8 @@ typedef struct bood_model {
 
     char arch[32];
     uint32_t n_layer, n_embd, n_ff, n_head, n_head_kv, n_ctx;
+    uint32_t n_expert, n_expert_used; /* 0 = dense FFN; n_ff = per-expert ff */
+    float expert_w_scale;             /* router weight scale (default 1) */
     uint32_t head_dim;   /* n_embd / n_head */
     uint32_t rope_dim;   /* <= head_dim, usually == head_dim */
     uint32_t vocab_size;
@@ -150,6 +158,9 @@ void bood_dequant_row(const bood_tensor_t *w, uint64_t row,
 /* Load-time grouped repack of Q4_0/Q8_0 2D tensors (quant.c).
    No-op without AVX2 or when BOOD_NO_PACK=1. Called by the loader. */
 void bood_pack_grouped(bood_model_t *m);
+/* Matvec against one expert slab of a 3D [in, out, n_expert] tensor. */
+void bood_matvec_expert(const bood_tensor_t *w, uint32_t expert,
+                        const float *x, float *y);
 float bood_fp16_to_f32(uint16_t h);
 int   bood_ggml_block_size(uint32_t type);
 int   bood_ggml_type_size(uint32_t type);
@@ -230,6 +241,11 @@ typedef struct bood_session {
     float *rope_inv_freq; /* [rope_dim/2] */
     float *rope_cos, *rope_sin; /* [batch_cap][rope_dim/2] */
     float *blogits; /* [batch_cap][vocab] lazy scratch for batched-logits eval */
+    /* MoE scratch (allocated only when n_expert > 0) */
+    float   *moe_logits; /* [n_expert] router logits, probs in place after route */
+    float   *moe_w;      /* [n_expert_used] renormalized top-k weights */
+    int32_t *moe_idx;    /* [n_expert_used] selected experts */
+    float   *moe_tmp;    /* [n_embd] per-expert output scratch */
     uint64_t spec_stats[3]; /* lookup speculation counters (engine.c) */
 } bood_session_t;
 

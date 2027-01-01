@@ -17,6 +17,7 @@ import numpy as np
 ARCH = "qwen2"  # -> C engine AUTO rope = neox (matches reference.py)
 QK_NORM = False  # --qk-norm: emit attn_q_norm/attn_k_norm (Qwen3-style)
 NL, D, FF, NH, NKV, VOCAB, CTX = 4, 128, 256, 4, 2, 320, 512
+N_EXPERT, N_EXPERT_USED, SHARED_EXP = 0, 2, False  # --moe N / --moe-used K / --shared-expert
 HEAD_DIM = D // NH
 T_F32, T_F16, T_Q4_0, T_Q4_1, T_Q5_0, T_Q5_1, T_Q8_0 = 0, 1, 2, 3, 6, 7, 8
 T_Q2_K, T_Q3_K, T_Q4_K, T_Q5_K, T_Q6_K = 10, 11, 12, 13, 14
@@ -295,39 +296,51 @@ def build_tensors(rng, quant):
         s = scale if scale else 0.8 / np.sqrt(c)
         return (rng.standard_normal((r, c)) * s).astype(np.float32)
 
-    def add_mat(name, w):
+    def encode_mat(w, q):
         # Like real GGUF converters: K-quants need cols % 256 == 0,
         # other rows fall back to Q8_0.
-        q = quant
         if q in K_QUANTS and w.shape[1] % 256 != 0:
             q = "q8_0"
-        dims = [w.shape[1], w.shape[0]]
         if q == "f32":
-            tensors.append((name, dims, T_F32, w.astype("<f4").tobytes()))
-        elif q == "f16":
-            tensors.append((name, dims, T_F16, w.astype("<f2").tobytes()))
-        elif q == "q8_0":
-            tensors.append((name, dims, T_Q8_0, quantize_q8_0(w)))
-        elif q == "q4_0":
-            tensors.append((name, dims, T_Q4_0, quantize_q4_0(w)))
-        elif q == "q4_1":
-            tensors.append((name, dims, T_Q4_1, quantize_q4_1(w)))
-        elif q == "q5_0":
-            tensors.append((name, dims, T_Q5_0, quantize_q5_0(w)))
-        elif q == "q5_1":
-            tensors.append((name, dims, T_Q5_1, quantize_q5_1(w)))
-        elif q == "q4_k":
-            tensors.append((name, dims, T_Q4_K, quantize_q4_k_bytes(w)))
-        elif q == "q5_k":
-            tensors.append((name, dims, T_Q5_K, quantize_q5_k(w)))
-        elif q == "q6_k":
-            tensors.append((name, dims, T_Q6_K, quantize_q6_k(w)))
-        elif q == "q3_k":
-            tensors.append((name, dims, T_Q3_K, quantize_q3_k(w)))
-        elif q == "q2_k":
-            tensors.append((name, dims, T_Q2_K, quantize_q2_k(w)))
-        else:
-            raise ValueError(q)
+            return T_F32, w.astype("<f4").tobytes()
+        if q == "f16":
+            return T_F16, w.astype("<f2").tobytes()
+        if q == "q8_0":
+            return T_Q8_0, quantize_q8_0(w)
+        if q == "q4_0":
+            return T_Q4_0, quantize_q4_0(w)
+        if q == "q4_1":
+            return T_Q4_1, quantize_q4_1(w)
+        if q == "q5_0":
+            return T_Q5_0, quantize_q5_0(w)
+        if q == "q5_1":
+            return T_Q5_1, quantize_q5_1(w)
+        if q == "q4_k":
+            return T_Q4_K, quantize_q4_k_bytes(w)
+        if q == "q5_k":
+            return T_Q5_K, quantize_q5_k(w)
+        if q == "q6_k":
+            return T_Q6_K, quantize_q6_k(w)
+        if q == "q3_k":
+            return T_Q3_K, quantize_q3_k(w)
+        if q == "q2_k":
+            return T_Q2_K, quantize_q2_k(w)
+        raise ValueError(q)
+
+    def add_mat(name, w):
+        tp, blob = encode_mat(w, quant)
+        tensors.append((name, [w.shape[1], w.shape[0]], tp, blob))
+
+    def add_mat3(name, w3):
+        # w3: (n_expert, rows, cols); GGUF dims [cols, rows, n_expert]
+        # with expert slabs concatenated in order.
+        blobs, tp = [], None
+        for e in range(w3.shape[0]):
+            t_e, b_e = encode_mat(w3[e], quant)
+            tp = tp if tp is not None else t_e
+            blobs.append(b_e)
+        tensors.append((name, [w3.shape[2], w3.shape[1], w3.shape[0]], tp,
+                        b"".join(blobs)))
 
     def add_vec(name, v):
         tensors.append((name, [len(v)], T_F32, v.astype("<f4").tobytes()))
@@ -352,9 +365,25 @@ def build_tensors(rng, quant):
             add_vec(p + "attn_k_norm.weight", hw)
         add_mat(p + "attn_output.weight", mat(D, NH * HEAD_DIM))
         add_vec(p + "ffn_norm.weight", norm_w())
-        add_mat(p + "ffn_gate.weight", mat(FF, D))
-        add_mat(p + "ffn_up.weight", mat(FF, D))
-        add_mat(p + "ffn_down.weight", mat(D, FF))
+        if N_EXPERT:
+            add_mat(p + "ffn_gate_inp.weight", mat(N_EXPERT, D))
+            add_mat3(p + "ffn_gate_exps.weight",
+                     (rng.standard_normal((N_EXPERT, FF, D)) *
+                      (0.8 / np.sqrt(D))).astype(np.float32))
+            add_mat3(p + "ffn_up_exps.weight",
+                     (rng.standard_normal((N_EXPERT, FF, D)) *
+                      (0.8 / np.sqrt(D))).astype(np.float32))
+            add_mat3(p + "ffn_down_exps.weight",
+                     (rng.standard_normal((N_EXPERT, D, FF)) *
+                      (0.8 / np.sqrt(FF))).astype(np.float32))
+            if SHARED_EXP:
+                add_mat(p + "ffn_gate_shexp.weight", mat(FF, D))
+                add_mat(p + "ffn_up_shexp.weight", mat(FF, D))
+                add_mat(p + "ffn_down_shexp.weight", mat(D, FF))
+        else:
+            add_mat(p + "ffn_gate.weight", mat(FF, D))
+            add_mat(p + "ffn_up.weight", mat(FF, D))
+            add_mat(p + "ffn_down.weight", mat(D, FF))
     return tensors
 
 
@@ -401,6 +430,9 @@ def write_gguf(path, tensors, tokens, types):
     w_kv_u32(f"{ARCH}.context_length", CTX)
     w_kv_u32(f"{ARCH}.embedding_length", D)
     w_kv_u32(f"{ARCH}.feed_forward_length", FF)
+    if N_EXPERT:
+        w_kv_u32(f"{ARCH}.expert_count", N_EXPERT)
+        w_kv_u32(f"{ARCH}.expert_used_count", N_EXPERT_USED)
     w_kv_u32(f"{ARCH}.attention.head_count", NH)
     w_kv_u32(f"{ARCH}.attention.head_count_kv", NKV)
     w_kv_u32(f"{ARCH}.attention.key_length", HEAD_DIM)
@@ -447,7 +479,7 @@ def write_gguf(path, tensors, tokens, types):
 
 
 def main():
-    global D, FF, HEAD_DIM, NH, ARCH, QK_NORM
+    global D, FF, HEAD_DIM, NH, ARCH, QK_NORM, N_EXPERT, N_EXPERT_USED, SHARED_EXP
     ap = argparse.ArgumentParser()
     ap.add_argument("--quant", choices=["f32", "f16", "q8_0", "q4_0", "q4_1", "q5_0", "q5_1"] + list(K_QUANTS),
                     default="f32")
@@ -465,9 +497,16 @@ def main():
     ap.add_argument("--hd", type=int, default=None,
                     help="head_dim override (decoupled q_dim = nh*hd != d, Qwen3-style)")
     ap.add_argument("--name", default=None, help="output model name (default: quant)")
+    ap.add_argument("--moe", type=int, default=0, help="expert count (0 = dense FFN)")
+    ap.add_argument("--moe-used", type=int, default=2, help="experts per token (top-k)")
+    ap.add_argument("--shared-expert", action="store_true",
+                    help="emit a shared expert (MoE only)")
     args = ap.parse_args()
     ARCH = args.arch
     QK_NORM = args.qk_norm
+    N_EXPERT = args.moe
+    N_EXPERT_USED = args.moe_used
+    SHARED_EXP = args.shared_expert
     if args.nh:
         NH = args.nh
     if args.d:

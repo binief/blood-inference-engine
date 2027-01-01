@@ -2361,7 +2361,7 @@ void bood_pack_grouped(bood_model_t *m) {
     if (!m || !m->tensors) return;
     for (uint32_t ti = 0; ti < m->n_tensors; ti++) {
         bood_tensor_t *t = &m->tensors[ti];
-        if (t->n_dims < 2) continue;
+        if (t->n_dims != 2) continue; /* 3D expert stacks stay unpacked */
         if (t->type != BOOD_GGML_Q4_0 && t->type != BOOD_GGML_Q8_0) continue;
         int64_t ncol = (int64_t)t->dims[0], nrow = (int64_t)t->dims[1];
         if (ncol % 32 != 0 || nrow % BOOD_GROUP != 0 || nrow < BOOD_GROUP) continue;
@@ -2445,6 +2445,22 @@ void bood_matmat(const bood_tensor_t *w, const float *x, float *y,
     for (uint32_t t = 0; t < ntok; t++)
         bood_matvec(w, x + (size_t)t * (size_t)ncol,
                     y + (size_t)t * (size_t)nrow);
+}
+
+void bood_matvec_expert(const bood_tensor_t *w, uint32_t expert,
+                        const float *x, float *y) {
+    if (!w || w->n_dims != 3 || expert >= w->dims[2]) return;
+    int bs = bood_ggml_block_size(w->type);
+    int ts = bood_ggml_type_size(w->type);
+    if (bs <= 0 || ts <= 0) return;
+    bood_tensor_t view = *w;
+    size_t row_bytes = (size_t)(w->dims[0] / (uint64_t)bs) * (size_t)ts;
+    view.data = (const uint8_t *)w->data +
+                (size_t)expert * row_bytes * (size_t)w->dims[1];
+    view.n_dims = 2;
+    view.packed = NULL;     /* grouped layout is whole-tensor only */
+    view.packed_sc = NULL;
+    bood_matvec(&view, x, y);
 }
 
 void bood_matvec(const bood_tensor_t *w, const float *x, float *y) {

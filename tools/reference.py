@@ -52,16 +52,27 @@ def forward(g, tokens, rope_mode="neox"):
     base = kv[f"{arch}.rope.freq_base"]
     rope_dim = kv.get(f"{arch}.rope.dimension_count", hd)
     group = nh // nkv
+    n_exp = kv.get(f"{arch}.expert_count", 0)
+    exp_used = kv.get(f"{arch}.expert_used_count", 0)
+    exp_wscale = kv.get(f"{arch}.expert_weights_scale", 1.0)
 
     embd = g.dequant("token_embd.weight")
     # cache per-layer weights (dequantized once)
     layers = []
     for i in range(nl):
         p = f"blk.{i}."
-        L = {k: g.dequant(p + k) for k in
-             ["attn_norm.weight", "attn_q.weight", "attn_k.weight", "attn_v.weight",
-              "attn_output.weight", "ffn_norm.weight", "ffn_gate.weight",
-              "ffn_up.weight", "ffn_down.weight"]}
+        names = ["attn_norm.weight", "attn_q.weight", "attn_k.weight",
+                 "attn_v.weight", "attn_output.weight", "ffn_norm.weight"]
+        if n_exp:
+            names += ["ffn_gate_inp.weight", "ffn_gate_exps.weight",
+                      "ffn_up_exps.weight", "ffn_down_exps.weight"]
+            for sh in ["ffn_gate_shexp.weight", "ffn_up_shexp.weight",
+                       "ffn_down_shexp.weight"]:
+                if p + sh in g.tensors:
+                    names.append(sh)
+        else:
+            names += ["ffn_gate.weight", "ffn_up.weight", "ffn_down.weight"]
+        L = {k: g.dequant(p + k) for k in names}
         for bname in ["attn_q.bias", "attn_k.bias", "attn_v.bias",
                       "attn_q_norm.weight", "attn_k_norm.weight"]:
             if p + bname in g.tensors:
@@ -109,10 +120,32 @@ def forward(g, tokens, rope_mode="neox"):
                 attn[hh * hd:(hh + 1) * hd] = p @ V[:, kvh * hd:(kvh + 1) * hd]
             x = x + L["attn_output.weight"].astype(np.float64) @ attn
             h = rmsnorm(x, L["ffn_norm.weight"], eps)
-            gate = L["ffn_gate.weight"].astype(np.float64) @ h
-            up = L["ffn_up.weight"].astype(np.float64) @ h
-            mid = (gate / (1.0 + np.exp(-gate))) * up
-            x = x + L["ffn_down.weight"].astype(np.float64) @ mid
+            if n_exp:
+                # llama.cpp build_moe_ffn: softmax over all experts,
+                # top-k by prob, weights renormalized (clamp 6.1e-5)
+                rlog = L["ffn_gate_inp.weight"].astype(np.float64) @ h
+                pr = np.exp(rlog - rlog.max())
+                pr /= pr.sum()
+                idx = np.argsort(-pr, kind="stable")[:exp_used]
+                wts = pr[idx]
+                wts = wts / max(wts.sum(), 6.103515625e-5) * exp_wscale
+                acc = np.zeros_like(x)
+                for wi, e in zip(wts, idx):
+                    ge = L["ffn_gate_exps.weight"][e].astype(np.float64) @ h
+                    ue = L["ffn_up_exps.weight"][e].astype(np.float64) @ h
+                    mide = (ge / (1.0 + np.exp(-ge))) * ue
+                    acc += wi * (L["ffn_down_exps.weight"][e].astype(np.float64) @ mide)
+                if "ffn_gate_shexp.weight" in L:
+                    gs = L["ffn_gate_shexp.weight"].astype(np.float64) @ h
+                    us = L["ffn_up_shexp.weight"].astype(np.float64) @ h
+                    mids = (gs / (1.0 + np.exp(-gs))) * us
+                    acc += L["ffn_down_shexp.weight"].astype(np.float64) @ mids
+                x = x + acc
+            else:
+                gate = L["ffn_gate.weight"].astype(np.float64) @ h
+                up = L["ffn_up.weight"].astype(np.float64) @ h
+                mid = (gate / (1.0 + np.exp(-gate))) * up
+                x = x + L["ffn_down.weight"].astype(np.float64) @ mid
         logits = out_w.astype(np.float64) @ rmsnorm(x, out_norm, eps)
     return logits
 

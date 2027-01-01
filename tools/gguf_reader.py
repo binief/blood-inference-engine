@@ -110,7 +110,8 @@ class GGUF:
         return self.raw[start:start + nbytes], dims, tp
 
     def dequant(self, name):
-        """Return float32 array shaped (dims[1], dims[0]) or (dims[0],)."""
+        """Return float32 array shaped (dims[1], dims[0]), (dims[0],),
+        or (dims[2], dims[1], dims[0]) for 3D expert-stack tensors."""
         raw, dims, tp = self.tensor_bytes(name)
         if len(dims) == 1:
             if tp == GGML_F32:
@@ -118,7 +119,13 @@ class GGUF:
             if tp == GGML_F16:
                 return np.frombuffer(raw, dtype="<f2").astype(np.float32)
             raise ValueError(f"quantized 1D tensor {name}")
-        rows, cols = dims[1], dims[0]
+        rows = dims[1] * (dims[2] if len(dims) == 3 else 1)
+        out = self._dequant_flat(raw, rows, dims[0], tp, name)
+        if len(dims) == 3:
+            return out.reshape(dims[2], dims[1], dims[0])
+        return out
+
+    def _dequant_flat(self, raw, rows, cols, tp, name):
         if tp == GGML_F32:
             return np.frombuffer(raw, dtype="<f4").reshape(rows, cols).astype(np.float32)
         if tp == GGML_F16:

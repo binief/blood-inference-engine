@@ -279,6 +279,14 @@ int bood_model_load(const char *path, bood_model_t **out,
     hparam_f32(m, "rope.freq_base", &m->rope_freq_base);
     m->rms_eps = 1e-5f;
     hparam_f32(m, "attention.layer_norm_rms_epsilon", &m->rms_eps);
+    m->n_expert = 0; m->n_expert_used = 0; m->expert_w_scale = 1.0f;
+    hparam_u32(m, "expert_count", &m->n_expert);
+    if (m->n_expert > 0) {
+        if (!hparam_u32(m, "expert_used_count", &m->n_expert_used) ||
+            m->n_expert_used == 0)
+            FAIL("missing %s.expert_used_count for MoE model", m->arch);
+        hparam_f32(m, "expert_weights_scale", &m->expert_w_scale);
+    }
 
     /* ---- tokenizer metadata ---- */
     m->tok_embd = bood_find_tensor(m, "token_embd.weight");
@@ -341,9 +349,22 @@ int bood_model_load(const char *path, bood_model_t **out,
         NEED(attn_v, "attn_v.weight");
         NEED(attn_out, "attn_output.weight");
         NEED(ffn_norm, "ffn_norm.weight");
-        NEED(ffn_gate, "ffn_gate.weight");
-        NEED(ffn_up, "ffn_up.weight");
-        NEED(ffn_down, "ffn_down.weight");
+        if (m->n_expert > 0) {
+            NEED(ffn_gate_inp, "ffn_gate_inp.weight");
+            NEED(ffn_gate_exps, "ffn_gate_exps.weight");
+            NEED(ffn_up_exps, "ffn_up_exps.weight");
+            NEED(ffn_down_exps, "ffn_down_exps.weight");
+            OPT(ffn_gate_shexp, "ffn_gate_shexp.weight");
+            OPT(ffn_up_shexp, "ffn_up_shexp.weight");
+            OPT(ffn_down_shexp, "ffn_down_shexp.weight");
+            OPT(ffn_gate, "ffn_gate.weight");
+            OPT(ffn_up, "ffn_up.weight");
+            OPT(ffn_down, "ffn_down.weight");
+        } else {
+            NEED(ffn_gate, "ffn_gate.weight");
+            NEED(ffn_up, "ffn_up.weight");
+            NEED(ffn_down, "ffn_down.weight");
+        }
         OPT(attn_q_norm, "attn_q_norm.weight");
         OPT(attn_k_norm, "attn_k_norm.weight");
         OPT(q_bias, "attn_q.bias");
@@ -362,13 +383,25 @@ int bood_model_load(const char *path, bood_model_t **out,
     for (uint32_t i = 0; i < m->n_layer; i++) {
         const bood_layer_t *L = &m->layers[i];
         const bood_tensor_t *ws[] = { L->attn_q, L->attn_k, L->attn_v, L->attn_out,
-                                      L->ffn_gate, L->ffn_up, L->ffn_down };
+                                      L->ffn_gate, L->ffn_up, L->ffn_down,
+                                      L->ffn_gate_inp, L->ffn_gate_exps,
+                                      L->ffn_up_exps, L->ffn_down_exps,
+                                      L->ffn_gate_shexp, L->ffn_up_shexp,
+                                      L->ffn_down_shexp };
         for (size_t j = 0; j < sizeof(ws)/sizeof(ws[0]); j++) {
+            if (!ws[j]) continue;
             if (!bood_ggml_supported(ws[j]->type)) {
                 FAIL("unsupported tensor type %u for '%s' (supported: F32/F16, "
                      "Q4_0/Q4_1/Q5_0/Q5_1/Q8_0, Q2_K..Q6_K)", ws[j]->type, ws[j]->name);
             }
         }
+        /* shared-expert scratch buffers are sized by n_ff; reject
+           models whose shared expert intermediate differs rather
+           than silently overflowing them */
+        if (L->ffn_gate_shexp && L->ffn_gate_shexp->n_dims >= 2 &&
+            L->ffn_gate_shexp->dims[1] != m->n_ff)
+            FAIL("shared-expert intermediate (%llu) != feed_forward_length (%u)",
+                 (unsigned long long)L->ffn_gate_shexp->dims[1], m->n_ff);
     }
 
     /* grouped repack for the hot matvec/matmat types (quant.c) */
