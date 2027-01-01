@@ -27,7 +27,9 @@ bood-portable: $(SRCS) $(HDRS)
 
 # Correctness: tiny synthetic GGUFs vs the independent NumPy reference
 # (tools/reference.py), plus a batched-prefill generation smoke run.
-# Requires: $(PYTHON) with numpy installed (pip install numpy).
+# Requires: $(PYTHON) with numpy installed (pip install numpy). The
+# pre-tokenizer oracle additionally uses the 'regex' module if present
+# (pip install regex); it is skipped when the module is absent.
 test: bood
 	@set -e; \
 	tmp=$$(mktemp -d); \
@@ -57,6 +59,8 @@ test: bood
 	./bood run -m $$tmp/tiny-q4_0.gguf --prompt-tokens 10,20,30,40,50 \
 		-n 8 --greedy --no-chat -t 2 >/dev/null; \
 	$(PYTHON) tools/test_server.py $$tmp/tiny-q4_0.gguf ./bood; \
+	$(PYTHON) tools/test_server_concurrent.py $$tmp/tiny-q4_0.gguf ./bood; \
+	$(PYTHON) tools/test_pretok.py $$tmp/tiny-f32.gguf ./bood; \
 	echo "make test: all passed"
 
 clean:

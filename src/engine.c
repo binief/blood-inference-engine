@@ -16,13 +16,163 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__AVX2__) || defined(__F16C__) || defined(__AVX512VNNI__)
+#include <immintrin.h>
+#endif
 #if defined(_OPENMP)
 #include <omp.h>
 #endif
 
+#if defined(__AVX2__)
+static inline float hsum256_ps(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 s = _mm_add_ps(lo, hi);
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+    return _mm_cvtss_f32(s);
+}
+#endif
+
+/* a·b over n elements. The scalar form is a serial FP-add chain
+   (no reassociation without -ffast-math); the AVX2+FMA form keeps
+   two vector accumulators and sums once. Summation order changes,
+   values agree to float rounding. */
+static inline float dot_f32(const float *a, const float *b, uint32_t n) {
+#if defined(__AVX2__) && defined(__FMA__)
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    uint32_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i),
+                               _mm256_loadu_ps(b + i), acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 8),
+                               _mm256_loadu_ps(b + i + 8), acc1);
+    }
+    if (i + 8 <= n) {
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i),
+                               _mm256_loadu_ps(b + i), acc0);
+        i += 8;
+    }
+    float s = hsum256_ps(_mm256_add_ps(acc0, acc1));
+    for (; i < n; i++) s += a[i] * b[i];
+    return s;
+#else
+    float s = 0.0f;
+    for (uint32_t i = 0; i < n; i++) s += a[i] * b[i];
+    return s;
+#endif
+}
+
+/* oh[0..n) += p * vt[0..n) (attention weighted-V accumulation). */
+static inline void axpy_f32(float *oh, float p, const float *vt, uint32_t n) {
+#if defined(__AVX2__) && defined(__FMA__)
+    __m256 pv = _mm256_set1_ps(p);
+    uint32_t i = 0;
+    for (; i + 8 <= n; i += 8)
+        _mm256_storeu_ps(oh + i,
+            _mm256_fmadd_ps(pv, _mm256_loadu_ps(vt + i),
+                            _mm256_loadu_ps(oh + i)));
+    for (; i < n; i++) oh[i] += p * vt[i];
+#else
+    for (uint32_t i = 0; i < n; i++) oh[i] += p * vt[i];
+#endif
+}
+
+#if defined(__AVX2__) && defined(__SSE4_1__)
+/* Vector expf (Cephes-style polynomial, public-domain design):
+   max relative error ~1e-6 over the clamped range [-87.3, 87.3]
+   (verified against libm expf); outside, inputs clamp — softmax
+   (x <= 0 after max subtraction) and SiLU (exp(-g)) are both
+   insensitive to the clamp values. floor_ps needs SSE4.1, which
+   every AVX2 CPU has; guarded anyway. */
+static inline __m256 exp256_ps(__m256 x) {
+    const __m256 c1 = _mm256_set1_ps(0.693359375f);      /* log(2) hi */
+    const __m256 c2 = _mm256_set1_ps(-2.12194440e-4f);   /* log(2) lo */
+    const __m256 log2e = _mm256_set1_ps(1.4426950408889634f);
+    x = _mm256_max_ps(x, _mm256_set1_ps(-87.336544f));
+    x = _mm256_min_ps(x, _mm256_set1_ps(87.336544f));
+    __m256 fx = _mm256_floor_ps(_mm256_add_ps(_mm256_mul_ps(x, log2e),
+                                              _mm256_set1_ps(0.5f)));
+    __m256 r = _mm256_sub_ps(x, _mm256_mul_ps(fx, c1));
+    r = _mm256_sub_ps(r, _mm256_mul_ps(fx, c2));
+    __m256 r2 = _mm256_mul_ps(r, r);
+    __m256 y = _mm256_set1_ps(1.9875691500E-4f);
+    y = _mm256_add_ps(_mm256_mul_ps(y, r), _mm256_set1_ps(1.3981999507E-3f));
+    y = _mm256_add_ps(_mm256_mul_ps(y, r), _mm256_set1_ps(8.3334519073E-3f));
+    y = _mm256_add_ps(_mm256_mul_ps(y, r), _mm256_set1_ps(4.1665795894E-2f));
+    y = _mm256_add_ps(_mm256_mul_ps(y, r), _mm256_set1_ps(1.6666665459E-1f));
+    y = _mm256_add_ps(_mm256_mul_ps(y, r), _mm256_set1_ps(5.0000001201E-1f));
+    y = _mm256_mul_ps(y, r2);
+    y = _mm256_add_ps(y, r);
+    y = _mm256_add_ps(y, _mm256_set1_ps(1.0f));
+    __m256i emm = _mm256_cvtps_epi32(fx);
+    emm = _mm256_add_epi32(emm, _mm256_set1_epi32(127));
+    __m256 pow2 = _mm256_castsi256_ps(_mm256_slli_epi32(emm, 23));
+    return _mm256_mul_ps(y, pow2);
+}
+#endif
+
+/* scores[t] = exp(scores[t] - mx) for t < n; returns the sum.
+   (Softmax max-subtraction + exponentiation, vectorized.) */
+static inline float softmax_exp(float *scores, float mx, uint32_t n) {
+#if defined(__AVX2__) && defined(__SSE4_1__)
+    __m256 mxv = _mm256_set1_ps(mx);
+    __m256 acc = _mm256_setzero_ps();
+    uint32_t t = 0;
+    for (; t + 8 <= n; t += 8) {
+        __m256 e = exp256_ps(_mm256_sub_ps(_mm256_loadu_ps(scores + t), mxv));
+        _mm256_storeu_ps(scores + t, e);
+        acc = _mm256_add_ps(acc, e);
+    }
+    float sum = hsum256_ps(acc);
+    for (; t < n; t++) { scores[t] = expf(scores[t] - mx); sum += scores[t]; }
+    return sum;
+#else
+    float sum = 0.0f;
+    for (uint32_t t = 0; t < n; t++) { scores[t] = expf(scores[t] - mx); sum += scores[t]; }
+    return sum;
+#endif
+}
+
+/* mid[i] = silu(gate[i]) * up[i], silu(g) = g / (1 + exp(-g)). */
+static inline void silu_mul(const float *gate, const float *up,
+                            float *mid, uint32_t n) {
+#if defined(__AVX2__) && defined(__SSE4_1__)
+    uint32_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 gv = _mm256_loadu_ps(gate + i);
+        __m256 e = exp256_ps(_mm256_sub_ps(_mm256_setzero_ps(), gv));
+        __m256 silu = _mm256_div_ps(gv, _mm256_add_ps(_mm256_set1_ps(1.0f), e));
+        _mm256_storeu_ps(mid + i,
+                         _mm256_mul_ps(silu, _mm256_loadu_ps(up + i)));
+    }
+    for (; i < n; i++) {
+        float g = gate[i];
+        mid[i] = (g / (1.0f + expf(-g))) * up[i];
+    }
+#else
+    for (uint32_t i = 0; i < n; i++) {
+        float g = gate[i];
+        mid[i] = (g / (1.0f + expf(-g))) * up[i];
+    }
+#endif
+}
+
 static void rmsnorm(const float *x, const float *w, float *out, uint32_t n, float eps) {
     float ss = 0.0f;
+#if defined(__AVX2__) && defined(__FMA__)
+    __m256 acc = _mm256_setzero_ps();
+    uint32_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 v = _mm256_loadu_ps(x + i);
+        acc = _mm256_fmadd_ps(v, v, acc);
+    }
+    ss = hsum256_ps(acc);
+    for (; i < n; i++) ss += x[i] * x[i];
+#else
     for (uint32_t i = 0; i < n; i++) ss += x[i] * x[i];
+#endif
     float scale = 1.0f / sqrtf(ss / (float)n + eps);
     for (uint32_t i = 0; i < n; i++) out[i] = x[i] * scale * w[i];
 }
@@ -219,24 +369,18 @@ int bood_eval_token(bood_session_t *s, int32_t token, uint32_t pos,
             float mx = -INFINITY;
             for (uint32_t t = 0; t <= pos; t++) {
                 const float *kt = K + (size_t)t * kv_dim + kvh * head_dim;
-                float d = 0.0f;
-                for (uint32_t d_i = 0; d_i < head_dim; d_i++) d += qh[d_i] * kt[d_i];
-                d *= scale;
+                float d = dot_f32(qh, kt, head_dim) * scale;
                 scores[t] = d;
                 if (d > mx) mx = d;
             }
-            float sum = 0.0f;
-            for (uint32_t t = 0; t <= pos; t++) {
-                scores[t] = expf(scores[t] - mx);
-                sum += scores[t];
-            }
+            float sum = softmax_exp(scores, mx, pos + 1);
             float inv = 1.0f / sum;
             float *oh = s->attn + h * head_dim;
             for (uint32_t t = 0; t <= pos; t++) {
                 float p = scores[t] * inv;
                 if (p == 0.0f) continue;
                 const float *vt = V + (size_t)t * kv_dim + kvh * head_dim;
-                for (uint32_t d_i = 0; d_i < head_dim; d_i++) oh[d_i] += p * vt[d_i];
+                axpy_f32(oh, p, vt, head_dim);
             }
         }
 
@@ -249,11 +393,7 @@ int bood_eval_token(bood_session_t *s, int32_t token, uint32_t pos,
         rmsnorm(s->x, (const float *)L->ffn_norm->data, s->x_norm, n_embd, m->rms_eps);
         bood_matvec(L->ffn_gate, s->x_norm, s->ff_gate);
         bood_matvec(L->ffn_up, s->x_norm, s->ff_up);
-        for (uint32_t i = 0; i < m->n_ff; i++) {
-            float g = s->ff_gate[i];
-            float silu = g / (1.0f + expf(-g));
-            s->ff_mid[i] = silu * s->ff_up[i];
-        }
+        silu_mul(s->ff_gate, s->ff_up, s->ff_mid, m->n_ff);
         bood_matvec(L->ffn_down, s->ff_mid, s->q); /* reuse dead q buffer */
         for (uint32_t i = 0; i < n_embd; i++) s->x[i] += s->q[i];
     }
@@ -359,24 +499,18 @@ int bood_eval_prompt(bood_session_t *s, const int32_t *tokens,
                     float mx = -INFINITY;
                     for (uint32_t tt = 0; tt <= pos; tt++) {
                         const float *kt = K + (size_t)tt * kv_dim + kvh * head_dim;
-                        float d = 0.0f;
-                        for (uint32_t d_i = 0; d_i < head_dim; d_i++) d += qh[d_i] * kt[d_i];
-                        d *= scale;
+                        float d = dot_f32(qh, kt, head_dim) * scale;
                         scores[tt] = d;
                         if (d > mx) mx = d;
                     }
-                    float sum = 0.0f;
-                    for (uint32_t tt = 0; tt <= pos; tt++) {
-                        scores[tt] = expf(scores[tt] - mx);
-                        sum += scores[tt];
-                    }
+                    float sum = softmax_exp(scores, mx, pos + 1);
                     float inv = 1.0f / sum;
                     float *oh = s->battn + (size_t)t * q_dim + h * head_dim;
                     for (uint32_t tt = 0; tt <= pos; tt++) {
                         float p = scores[tt] * inv;
                         if (p == 0.0f) continue;
                         const float *vt = V + (size_t)tt * kv_dim + kvh * head_dim;
-                        for (uint32_t d_i = 0; d_i < head_dim; d_i++) oh[d_i] += p * vt[d_i];
+                        axpy_f32(oh, p, vt, head_dim);
                     }
                 }
             }
@@ -398,11 +532,7 @@ int bood_eval_prompt(bood_session_t *s, const int32_t *tokens,
                 const float *gate = s->bff_gate + (size_t)t * m->n_ff;
                 const float *up = s->bff_up + (size_t)t * m->n_ff;
                 float *mid = s->bff_mid + (size_t)t * m->n_ff;
-                for (uint32_t i = 0; i < m->n_ff; i++) {
-                    float g = gate[i];
-                    float silu = g / (1.0f + expf(-g));
-                    mid[i] = silu * up[i];
-                }
+                silu_mul(gate, up, mid, m->n_ff);
             }
             bood_matmat(L->ffn_down, s->bff_mid, s->bq, T);
             for (uint32_t t = 0; t < T; t++)

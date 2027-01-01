@@ -114,17 +114,24 @@ curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
   fall back to per-token matvecs inside `bood_matmat`. Still well
   short of llama.cpp's pp128 — token-vectorized matmat kernels are
   future work.
-- **Server is single-flight**: one generation at a time (requests
-  queue on the accept loop; no continuous batching yet). Streaming
-  and multi-turn chat work, but there is no per-session KV reuse —
-  each request re-evaluates its prompt (clients resend history, so
-  this is just a speed cost on long histories).
-- **Pre-tokenizer matches the Qwen2/GPT-4 regex** (all alternatives,
-  verified chunk-for-chunk against a reference implementation;
-  `BOOD_DEBUG_PRETOK=1` prints the splits). Remaining approximation:
-  Unicode `\p{L}`/`\p{N}` categories (non-ASCII digits/punctuation
-  classify as letters), so exotic scripts may split differently —
-  token ids are still valid model tokens.
+- **Server uses continuous batching**: a poll-driven scheduler
+  accepts requests concurrently and advances each in-flight request
+  one token per round (small session pool, 1–4 sessions capped at
+  ~1 GiB total KV). Prefill is chunked into 32-token slices
+  interleaved with other clients' decode steps, so a long prompt
+  stalls peers by at most one slice. Streaming and multi-turn chat
+  work, but there is no per-session KV reuse — each request
+  re-evaluates its prompt (clients resend history, so this is just
+  a speed cost on long histories), and evaluations run sequentially
+  on the shared thread pool, so aggregate throughput is unchanged:
+  the win is latency/fairness under concurrent clients.
+- **Pre-tokenizer matches the Qwen2/GPT-4 regex** (all alternatives;
+  `BOOD_DEBUG_PRETOK=1` prints the splits). `\p{L}`/`\p{N}` membership
+  uses generated Unicode 14 range tables, and `tools/test_pretok.py`
+  (run by `make test` when the Python `regex` module is present)
+  verifies the splits chunk-for-chunk against the canonical regex.
+  Scripts encoded after Unicode 14 may still split differently from
+  a newer tokenizer — token ids remain valid model tokens either way.
 - **No GPU yet**: CPU backend ships; CUDA/Vulkan designs + reference
   kernels are in [`gpu/`](gpu/README.md), blocked on hardware.
 - **Blood wrapper is a skeleton** (adaptation to your Blood version's

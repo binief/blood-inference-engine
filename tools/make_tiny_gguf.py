@@ -404,6 +404,7 @@ def write_gguf(path, tensors, tokens, types):
     w_kv_u32(f"{ARCH}.attention.head_count", NH)
     w_kv_u32(f"{ARCH}.attention.head_count_kv", NKV)
     w_kv_u32(f"{ARCH}.attention.key_length", HEAD_DIM)
+    w_kv_u32(f"{ARCH}.attention.value_length", HEAD_DIM)
     w_kv_u32(f"{ARCH}.rope.dimension_count", HEAD_DIM)
     w_kv_f32(f"{ARCH}.rope.freq_base", 10000.0)
     w_kv_f32(f"{ARCH}.attention.layer_norm_rms_epsilon", 1e-5)
