@@ -37,6 +37,7 @@ test: bood
 	done; \
 	$(PYTHON) tools/make_tiny_gguf.py --quant f32 --arch llama --out $$tmp/tiny-llama-f32.gguf; \
 	$(PYTHON) tools/make_tiny_gguf.py --quant f32 --arch qwen3 --qk-norm --out $$tmp/tiny-qwen3-f32.gguf; \
+	$(PYTHON) tools/make_tiny_gguf.py --quant f32 --arch qwen3 --qk-norm --d 256 --nh 6 --hd 64 --out $$tmp/tiny-qwen3dec-f32.gguf; \
 	for q in q2_k q3_k q4_k q5_k q6_k; do \
 		$(PYTHON) tools/make_tiny_gguf.py --quant $$q --d 256 --ff 512 --out $$tmp/tiny-$$q.gguf; \
 	done; \
@@ -44,6 +45,7 @@ test: bood
 	$(PYTHON) tools/reference.py $$tmp/tiny-f16.gguf --bood ./bood --tol 0.01; \
 	$(PYTHON) tools/reference.py $$tmp/tiny-llama-f32.gguf --bood ./bood --rope auto; \
 	$(PYTHON) tools/reference.py $$tmp/tiny-qwen3-f32.gguf --bood ./bood --rope auto; \
+	$(PYTHON) tools/reference.py $$tmp/tiny-qwen3dec-f32.gguf --bood ./bood --rope auto; \
 	$(PYTHON) tools/reference.py $$tmp/tiny-q8_0.gguf --bood ./bood --tol 0.05; \
 	$(PYTHON) tools/reference.py $$tmp/tiny-q4_0.gguf --bood ./bood --tol 0.05; \
 	$(PYTHON) tools/reference.py $$tmp/tiny-q4_1.gguf --bood ./bood --tol 0.05; \
