@@ -168,9 +168,12 @@ are coherent (see TL;DR commands).
 3. ~~**Q4_K/Q6_K kernels**~~ — **done** (all of Q2_K..Q6_K; Q4_K_M
    mixed files included). Verified against gguf-py's dequantizers
    (exact match on generated files) in addition to `make test`.
-4. **Fused ops**: RMSNorm+matvec epilogues, flash-decoding attention;
-   persistent thread pool instead of per-matvec OpenMP forks.
-   (RoPE frequencies/cos-sin caching already done.)
+4. **Fused ops**: RMSNorm+matvec epilogues, flash-decoding attention.
+   (RoPE frequencies/cos-sin caching already done. Persistent thread
+   pool measured 2027-01: no headroom — libgomp spin-wait already
+   hides fork cost; `OMP_WAIT_POLICY=PASSIVE` costs ~45% decode
+   (82 vs 144 tok/s synthetic) from worker wake-up latency, so
+   spin-waiting is what we want. Revisit only at many-thread counts.)
 5. **GPU backends**: CUDA first (design + reference kernels in
    [`gpu/`](gpu/README.md)), then Vulkan; `--gpu-layers` hybrid split.
 6. **Blood front-end** completion (CLI/server in Blood over the C ABI),
