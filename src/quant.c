@@ -2038,6 +2038,320 @@ static void matmat_q6_k(const bood_tensor_t *w, const float *x, float *y,
     }
 }
 
+/* ---- grouped repack (Phase 1/2): rows grouped by 4, block-major ----
+   Layout: for group g (rows 4g..4g+3) and block b, the four rows'
+   verbatim type blocks are contiguous. One activation block load then
+   serves 4 rows (matvec) and weight prep is amortized over 4 rows x
+   8 tokens in matmat tiles. Same bytes/param as the mmap layout
+   (Q4_0 additionally gets an fp32 scale side-array). Prototyped in
+   tools/kbench.c lineage (pkG4): matvec L3 +18%, DRAM ~neutral,
+   matmat 111 vs 89 GFLOPS shipped. Only built under AVX2; unpacked
+   tensors and non-AVX2 builds keep the kernels above. */
+#if defined(__AVX2__)
+#define BOOD_GROUP 4
+/* Bias-correction factors for the grouped kernels: the VNNI prep feeds
+   unsigned bytes (nibbles 0..15 resp. w+128), needing the -K*sum(qx)
+   correction; the AVX2 prep already subtracts the bias, so the factor
+   is 0 there. (Applying it under AVX2 was a real bug caught by the
+   x86-64-v3 reference test.) */
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+#define GRP_CORR_Q4_0 8.0f
+#define GRP_CORR_Q8_0 128.0f
+#else
+#define GRP_CORR_Q4_0 0.0f
+#define GRP_CORR_Q8_0 0.0f
+#endif
+static void matvec_q4_0_grouped(const bood_tensor_t *w, const float *x, float *y,
+                                int64_t nrow, int64_t ncol) {
+    int8_t *qx; float *qs; int32_t *qsum;
+    quantize_act(x, ncol, &qx, &qs, &qsum);
+    int64_t nb = ncol / 32;
+    int64_t ng = nrow / BOOD_GROUP;
+    const uint8_t *W = (const uint8_t *)w->packed;
+    const float *S = w->packed_sc;
+    #pragma omp parallel for schedule(static) if(ng >= 128)
+    for (int64_t g = 0; g < ng; g++) {
+        const uint8_t *wg = W + (size_t)g * nb * BOOD_GROUP * 18;
+        const float *sg = S + (size_t)g * nb * BOOD_GROUP;
+        __m256 acc[BOOD_GROUP]; float corr[BOOD_GROUP];
+        for (int r = 0; r < BOOD_GROUP; r++) { acc[r] = _mm256_setzero_ps(); corr[r] = 0.0f; }
+        int64_t b = 0;
+        for (; b + 8 <= nb; b += 8) {
+            float scs[BOOD_GROUP][8];
+            for (int i = 0; i < 8; i++) {
+                int64_t bb = b + i;
+                __m256i qxv = _mm256_loadu_si256((const __m256i *)(qx + bb * 32));
+                const uint8_t *wb = wg + (size_t)bb * BOOD_GROUP * 18;
+                const float *sb = sg + (size_t)bb * BOOD_GROUP;
+                for (int r = 0; r < BOOD_GROUP; r++) {
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+                    __m256i dv = _mm256_dpbusd_epi32(_mm256_setzero_si256(),
+                        prep_q4_0_vnni(wb + r * 18 + 2), qxv);
+#else
+                    __m256i wp0, wp1;
+                    prep_q4_0_avx2(wb + r * 18 + 2, &wp0, &wp1);
+                    __m256i dv = dotvec_epi16_avx2(wp0, wp1, qx + bb * 32);
+#endif
+                    float sc = sb[r] * qs[bb];
+                    scs[r][i] = sc;
+                    acc[r] = fmadd256_ps(_mm256_set1_ps(sc), _mm256_cvtepi32_ps(dv), acc[r]);
+                }
+            }
+            __m256 qsv = _mm256_cvtepi32_ps(_mm256_loadu_si256((const __m256i *)(qsum + b)));
+            for (int r = 0; r < BOOD_GROUP; r++)
+                corr[r] -= GRP_CORR_Q4_0 * hsum256(fmadd256_ps(_mm256_loadu_ps(scs[r]), qsv,
+                                                      _mm256_setzero_ps()));
+        }
+        for (; b < nb; b++) {
+            __m256i qxv = _mm256_loadu_si256((const __m256i *)(qx + b * 32));
+            const uint8_t *wb = wg + (size_t)b * BOOD_GROUP * 18;
+            const float *sb = sg + (size_t)b * BOOD_GROUP;
+            for (int r = 0; r < BOOD_GROUP; r++) {
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+                __m256i dv = _mm256_dpbusd_epi32(_mm256_setzero_si256(),
+                    prep_q4_0_vnni(wb + r * 18 + 2), qxv);
+#else
+                __m256i wp0, wp1;
+                prep_q4_0_avx2(wb + r * 18 + 2, &wp0, &wp1);
+                __m256i dv = dotvec_epi16_avx2(wp0, wp1, qx + b * 32);
+#endif
+                float sc = sb[r] * qs[b];
+                acc[r] = fmadd256_ps(_mm256_set1_ps(sc), _mm256_cvtepi32_ps(dv), acc[r]);
+                corr[r] -= sc * GRP_CORR_Q4_0 * (float)qsum[b];
+            }
+        }
+        for (int r = 0; r < BOOD_GROUP; r++) y[g * BOOD_GROUP + r] = hsum256(acc[r]) + corr[r];
+    }
+}
+
+static void matvec_q8_0_grouped(const bood_tensor_t *w, const float *x, float *y,
+                                int64_t nrow, int64_t ncol) {
+    int8_t *qx; float *qs; int32_t *qsum;
+    quantize_act(x, ncol, &qx, &qs, &qsum);
+    int64_t nb = ncol / 32;
+    int64_t ng = nrow / BOOD_GROUP;
+    const uint8_t *W = (const uint8_t *)w->packed;
+    #pragma omp parallel for schedule(static) if(ng >= 128)
+    for (int64_t g = 0; g < ng; g++) {
+        const uint8_t *wg = W + (size_t)g * nb * BOOD_GROUP * 34;
+        __m256 acc[BOOD_GROUP]; float corr[BOOD_GROUP];
+        for (int r = 0; r < BOOD_GROUP; r++) { acc[r] = _mm256_setzero_ps(); corr[r] = 0.0f; }
+        int64_t b = 0;
+        for (; b + 8 <= nb; b += 8) {
+            float scs[BOOD_GROUP][8];
+            for (int i = 0; i < 8; i++) {
+                int64_t bb = b + i;
+                __m256i qxv = _mm256_loadu_si256((const __m256i *)(qx + bb * 32));
+                const uint8_t *wb = wg + (size_t)bb * BOOD_GROUP * 34;
+                for (int r = 0; r < BOOD_GROUP; r++) {
+                    const uint8_t *qw = wb + r * 34 + 2;
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+                    __m256i dv = _mm256_dpbusd_epi32(_mm256_setzero_si256(),
+                        prep_q8_vnni256((const int8_t *)qw), qxv);
+#else
+                    __m256i w0 = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)qw));
+                    __m256i w1 = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(qw + 16)));
+                    __m256i dv = dotvec_epi16_avx2(w0, w1, qx + bb * 32);
+#endif
+                    float sc = rd_f16(wb + r * 34) * qs[bb];
+                    scs[r][i] = sc;
+                    acc[r] = fmadd256_ps(_mm256_set1_ps(sc), _mm256_cvtepi32_ps(dv), acc[r]);
+                }
+            }
+            __m256 qsv = _mm256_cvtepi32_ps(_mm256_loadu_si256((const __m256i *)(qsum + b)));
+            for (int r = 0; r < BOOD_GROUP; r++)
+                corr[r] -= GRP_CORR_Q8_0 * hsum256(fmadd256_ps(_mm256_loadu_ps(scs[r]), qsv,
+                                                        _mm256_setzero_ps()));
+        }
+        for (; b < nb; b++) {
+            __m256i qxv = _mm256_loadu_si256((const __m256i *)(qx + b * 32));
+            const uint8_t *wb = wg + (size_t)b * BOOD_GROUP * 34;
+            for (int r = 0; r < BOOD_GROUP; r++) {
+                const uint8_t *qw = wb + r * 34 + 2;
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+                __m256i dv = _mm256_dpbusd_epi32(_mm256_setzero_si256(),
+                    prep_q8_vnni256((const int8_t *)qw), qxv);
+#else
+                __m256i w0 = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)qw));
+                __m256i w1 = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(qw + 16)));
+                __m256i dv = dotvec_epi16_avx2(w0, w1, qx + b * 32);
+#endif
+                float sc = rd_f16(wb + r * 34) * qs[b];
+                acc[r] = fmadd256_ps(_mm256_set1_ps(sc), _mm256_cvtepi32_ps(dv), acc[r]);
+                corr[r] -= sc * GRP_CORR_Q8_0 * (float)qsum[b];
+            }
+        }
+        for (int r = 0; r < BOOD_GROUP; r++) y[g * BOOD_GROUP + r] = hsum256(acc[r]) + corr[r];
+    }
+}
+
+/* grouped matmat: 4-row x 8-token register tiles over full 8-token
+   tiles; a trailing partial tile falls back to the shipped kernel on
+   the subrange (its own activation quantization). */
+static void matmat_q4_0_grouped(const bood_tensor_t *w, const float *x, float *y,
+                                uint32_t ntok, int64_t nrow, int64_t ncol);
+static void matmat_q8_0_grouped(const bood_tensor_t *w, const float *x, float *y,
+                                uint32_t ntok, int64_t nrow, int64_t ncol);
+
+static void matmat_q4_0_grouped(const bood_tensor_t *w, const float *x, float *y,
+                                uint32_t ntok, int64_t nrow, int64_t ncol) {
+    uint32_t full = ntok & ~7u;
+    if (full) {
+        int8_t *qx; float *qs; int32_t *qsum; int64_t nb;
+        quantize_act_batch(x, ncol, full, &qx, &qs, &qsum, &nb);
+        int64_t ng = nrow / BOOD_GROUP;
+        const uint8_t *W = (const uint8_t *)w->packed;
+        const float *S = w->packed_sc;
+        #pragma omp parallel for schedule(static) if(ng >= 128)
+        for (int64_t g = 0; g < ng; g++) {
+            const uint8_t *wg = W + (size_t)g * nb * BOOD_GROUP * 18;
+            const float *sg = S + (size_t)g * nb * BOOD_GROUP;
+            for (uint32_t tb = 0; tb < full; tb += 8) {
+                __m256 acc[BOOD_GROUP][8]; float corr[BOOD_GROUP][8];
+                for (int r = 0; r < BOOD_GROUP; r++)
+                    for (int t = 0; t < 8; t++) { acc[r][t] = _mm256_setzero_ps(); corr[r][t] = 0.0f; }
+                for (int64_t b = 0; b < nb; b++) {
+                    const uint8_t *wb = wg + (size_t)b * BOOD_GROUP * 18;
+                    const float *sb = sg + (size_t)b * BOOD_GROUP;
+                    __m256i qxv[8];
+                    for (int t = 0; t < 8; t++)
+                        qxv[t] = _mm256_loadu_si256((const __m256i *)(qx + ((size_t)(tb + t) * nb + b) * 32));
+                    for (int r = 0; r < BOOD_GROUP; r++) {
+                        float dw = sb[r];
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+                        __m256i wp = prep_q4_0_vnni(wb + r * 18 + 2);
+                        for (int t = 0; t < 8; t++) {
+                            size_t tok = (size_t)(tb + t) * (size_t)nb + (size_t)b;
+                            __m256i dv = _mm256_dpbusd_epi32(_mm256_setzero_si256(), wp, qxv[t]);
+                            float sc = dw * qs[tok];
+                            acc[r][t] = fmadd256_ps(_mm256_set1_ps(sc), _mm256_cvtepi32_ps(dv), acc[r][t]);
+                            corr[r][t] -= sc * GRP_CORR_Q4_0 * (float)qsum[tok];
+                        }
+#else
+                        __m256i wp0, wp1;
+                        prep_q4_0_avx2(wb + r * 18 + 2, &wp0, &wp1);
+                        for (int t = 0; t < 8; t++) {
+                            size_t tok = (size_t)(tb + t) * (size_t)nb + (size_t)b;
+                            __m256i dv = dotvec_epi16_avx2(wp0, wp1, qx + tok * 32);
+                            float sc = dw * qs[tok];
+                            acc[r][t] = fmadd256_ps(_mm256_set1_ps(sc), _mm256_cvtepi32_ps(dv), acc[r][t]);
+                            corr[r][t] -= sc * GRP_CORR_Q4_0 * (float)qsum[tok];
+                        }
+#endif
+                    }
+                }
+                for (int r = 0; r < BOOD_GROUP; r++)
+                    for (int t = 0; t < 8; t++)
+                        y[(size_t)(tb + t) * (size_t)nrow + g * BOOD_GROUP + r] =
+                            hsum256(acc[r][t]) + corr[r][t];
+            }
+        }
+    }
+    if (full < ntok)
+        matmat_q4_0(w, x + (size_t)full * (size_t)ncol,
+                    y + (size_t)full * (size_t)nrow, ntok - full, nrow, ncol);
+}
+
+static void matmat_q8_0_grouped(const bood_tensor_t *w, const float *x, float *y,
+                                uint32_t ntok, int64_t nrow, int64_t ncol) {
+    uint32_t full = ntok & ~7u;
+    if (full) {
+        int8_t *qx; float *qs; int32_t *qsum; int64_t nb;
+        quantize_act_batch(x, ncol, full, &qx, &qs, &qsum, &nb);
+        int64_t ng = nrow / BOOD_GROUP;
+        const uint8_t *W = (const uint8_t *)w->packed;
+        #pragma omp parallel for schedule(static) if(ng >= 128)
+        for (int64_t g = 0; g < ng; g++) {
+            const uint8_t *wg = W + (size_t)g * nb * BOOD_GROUP * 34;
+            for (uint32_t tb = 0; tb < full; tb += 8) {
+                __m256 acc[BOOD_GROUP][8]; float corr[BOOD_GROUP][8];
+                for (int r = 0; r < BOOD_GROUP; r++)
+                    for (int t = 0; t < 8; t++) { acc[r][t] = _mm256_setzero_ps(); corr[r][t] = 0.0f; }
+                for (int64_t b = 0; b < nb; b++) {
+                    const uint8_t *wb = wg + (size_t)b * BOOD_GROUP * 34;
+                    __m256i qxv[8];
+                    for (int t = 0; t < 8; t++)
+                        qxv[t] = _mm256_loadu_si256((const __m256i *)(qx + ((size_t)(tb + t) * nb + b) * 32));
+                    for (int r = 0; r < BOOD_GROUP; r++) {
+                        const uint8_t *qw = wb + r * 34 + 2;
+                        float dw = rd_f16(wb + r * 34);
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+                        __m256i wp = prep_q8_vnni256((const int8_t *)qw);
+                        for (int t = 0; t < 8; t++) {
+                            size_t tok = (size_t)(tb + t) * (size_t)nb + (size_t)b;
+                            __m256i dv = _mm256_dpbusd_epi32(_mm256_setzero_si256(), wp, qxv[t]);
+                            float sc = dw * qs[tok];
+                            acc[r][t] = fmadd256_ps(_mm256_set1_ps(sc), _mm256_cvtepi32_ps(dv), acc[r][t]);
+                            corr[r][t] -= sc * GRP_CORR_Q8_0 * (float)qsum[tok];
+                        }
+#else
+                        __m256i w0 = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)qw));
+                        __m256i w1 = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(qw + 16)));
+                        for (int t = 0; t < 8; t++) {
+                            size_t tok = (size_t)(tb + t) * (size_t)nb + (size_t)b;
+                            __m256i dv = dotvec_epi16_avx2(w0, w1, qx + tok * 32);
+                            float sc = dw * qs[tok];
+                            acc[r][t] = fmadd256_ps(_mm256_set1_ps(sc), _mm256_cvtepi32_ps(dv), acc[r][t]);
+                            corr[r][t] -= sc * GRP_CORR_Q8_0 * (float)qsum[tok];
+                        }
+#endif
+                    }
+                }
+                for (int r = 0; r < BOOD_GROUP; r++)
+                    for (int t = 0; t < 8; t++)
+                        y[(size_t)(tb + t) * (size_t)nrow + g * BOOD_GROUP + r] =
+                            hsum256(acc[r][t]) + corr[r][t];
+            }
+        }
+    }
+    if (full < ntok)
+        matmat_q8_0(w, x + (size_t)full * (size_t)ncol,
+                    y + (size_t)full * (size_t)nrow, ntok - full, nrow, ncol);
+}
+#endif /* __AVX2__ */
+
+/* Build the grouped layout for every eligible 2D Q4_0/Q8_0 tensor.
+   Failure (OOM) leaves the tensor unpacked — kernels fall back. */
+void bood_pack_grouped(bood_model_t *m) {
+#if defined(__AVX2__)
+    const char *e = getenv("BOOD_NO_PACK");
+    if (e && atoi(e) != 0) return;
+    if (!m || !m->tensors) return;
+    for (uint32_t ti = 0; ti < m->n_tensors; ti++) {
+        bood_tensor_t *t = &m->tensors[ti];
+        if (t->n_dims < 2) continue;
+        if (t->type != BOOD_GGML_Q4_0 && t->type != BOOD_GGML_Q8_0) continue;
+        int64_t ncol = (int64_t)t->dims[0], nrow = (int64_t)t->dims[1];
+        if (ncol % 32 != 0 || nrow % BOOD_GROUP != 0 || nrow < BOOD_GROUP) continue;
+        int64_t nb = ncol / 32, ng = nrow / BOOD_GROUP;
+        int bpb = (t->type == BOOD_GGML_Q4_0) ? 18 : 34;
+        uint8_t *packed = (uint8_t *)malloc((size_t)ng * nb * BOOD_GROUP * bpb);
+        float *psc = NULL;
+        if (t->type == BOOD_GGML_Q4_0)
+            psc = (float *)malloc((size_t)ng * nb * BOOD_GROUP * sizeof(float));
+        if (!packed || (t->type == BOOD_GGML_Q4_0 && !psc)) {
+            free(packed); free(psc);
+            continue;
+        }
+        const uint8_t *W = (const uint8_t *)t->data;
+        for (int64_t g = 0; g < ng; g++) {
+            for (int64_t b = 0; b < nb; b++) {
+                for (int r = 0; r < BOOD_GROUP; r++) {
+                    const uint8_t *src = W + ((size_t)(g * BOOD_GROUP + r) * nb + b) * bpb;
+                    memcpy(packed + (((size_t)g * nb + b) * BOOD_GROUP + r) * bpb,
+                           src, bpb);
+                    if (psc) psc[((size_t)g * nb + b) * BOOD_GROUP + r] = rd_f16(src);
+                }
+            }
+        }
+        t->packed = packed;
+        t->packed_sc = psc;
+    }
+#else
+    (void)m;
+#endif
+}
+
 void bood_matmat(const bood_tensor_t *w, const float *x, float *y,
                  uint32_t ntok) {
     if (ntok == 0 || !w || !x || !y) return;
@@ -2060,8 +2374,19 @@ void bood_matmat(const bood_tensor_t *w, const float *x, float *y,
             const float *xc = x + (size_t)off * (size_t)ncol;
             float *yc = y + (size_t)off * (size_t)nrow;
             switch (w->type) {
+#if defined(__AVX2__)
+            case BOOD_GGML_Q8_0:
+                if (w->packed) matmat_q8_0_grouped(w, xc, yc, chunk, nrow, ncol);
+                else matmat_q8_0(w, xc, yc, chunk, nrow, ncol);
+                break;
+            case BOOD_GGML_Q4_0:
+                if (w->packed) matmat_q4_0_grouped(w, xc, yc, chunk, nrow, ncol);
+                else matmat_q4_0(w, xc, yc, chunk, nrow, ncol);
+                break;
+#else
             case BOOD_GGML_Q8_0: matmat_q8_0(w, xc, yc, chunk, nrow, ncol); break;
             case BOOD_GGML_Q4_0: matmat_q4_0(w, xc, yc, chunk, nrow, ncol); break;
+#endif
             case BOOD_GGML_Q4_1: matmat_q4_1(w, xc, yc, chunk, nrow, ncol); break;
             case BOOD_GGML_Q5_0: matmat_q5_0(w, xc, yc, chunk, nrow, ncol); break;
             case BOOD_GGML_Q5_1: matmat_q5_1(w, xc, yc, chunk, nrow, ncol); break;
@@ -2087,10 +2412,20 @@ void bood_matvec(const bood_tensor_t *w, const float *x, float *y) {
        below is the reference every other backend must match. */
     switch (w->type) {
     case BOOD_GGML_Q8_0:
-        if (ncol % 32 == 0) { matvec_q8_0(w, x, y, nrow, ncol); return; }
+        if (ncol % 32 == 0) {
+#if defined(__AVX2__)
+            if (w->packed) { matvec_q8_0_grouped(w, x, y, nrow, ncol); return; }
+#endif
+            matvec_q8_0(w, x, y, nrow, ncol); return;
+        }
         break;
     case BOOD_GGML_Q4_0:
-        if (ncol % 32 == 0) { matvec_q4_0(w, x, y, nrow, ncol); return; }
+        if (ncol % 32 == 0) {
+#if defined(__AVX2__)
+            if (w->packed) { matvec_q4_0_grouped(w, x, y, nrow, ncol); return; }
+#endif
+            matvec_q4_0(w, x, y, nrow, ncol); return;
+        }
         break;
     case BOOD_GGML_Q4_1:
         if (ncol % 32 == 0) { matvec_q4_1(w, x, y, nrow, ncol); return; }

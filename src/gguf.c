@@ -371,6 +371,9 @@ int bood_model_load(const char *path, bood_model_t **out,
         }
     }
 
+    /* grouped repack for the hot matvec/matmat types (quant.c) */
+    bood_pack_grouped(m);
+
     *out = m;
     return 0;
 
@@ -379,6 +382,10 @@ fail:
         if (m->kvs) {
             for (uint32_t i = 0; i < m->n_kvs; i++) free(m->kvs[i].arr.strs);
             free(m->kvs);
+        }
+        for (uint32_t i = 0; i < m->n_tensors; i++) {
+            free(m->tensors[i].packed);
+            free(m->tensors[i].packed_sc);
         }
         free(m->tensors);
         free(m->layers);
@@ -395,6 +402,10 @@ void bood_model_free(bood_model_t *m) {
     if (m->kvs) {
         for (uint32_t i = 0; i < m->n_kvs; i++) free(m->kvs[i].arr.strs);
         free(m->kvs);
+    }
+    for (uint32_t i = 0; i < m->n_tensors; i++) {
+        free(m->tensors[i].packed);
+        free(m->tensors[i].packed_sc);
     }
     free(m->tensors);
     free(m->layers);

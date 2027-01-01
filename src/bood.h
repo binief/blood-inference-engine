@@ -63,6 +63,15 @@ typedef struct {
     uint32_t type;     /* ggml type */
     uint64_t offset;   /* from start of tensor data section */
     const void *data;  /* mmap pointer */
+    /* Grouped repack (quant.c, built at load; NULL when not repacked):
+       rows grouped by 4, blocks contiguous across the group so one
+       activation load serves 4 rows. `packed` holds verbatim copies
+       of the type's blocks in grouped order; `packed_sc` (Q4_0 only)
+       holds per-block scales preconverted to fp32 [group][block][4].
+       The mmap `data` stays authoritative for dequant_row (embeddings)
+       and as the fallback for unrepacked shapes/builds. */
+    void  *packed;
+    float *packed_sc;
 } bood_tensor_t;
 
 /* ---- per-layer resolved tensors -------------------------------------- */
@@ -138,6 +147,9 @@ void bood_matmat(const bood_tensor_t *w, const float *x, float *y,
 /* Dequantize one row (used for embeddings). */
 void bood_dequant_row(const bood_tensor_t *w, uint64_t row,
                       float *out, uint64_t ncol);
+/* Load-time grouped repack of Q4_0/Q8_0 2D tensors (quant.c).
+   No-op without AVX2 or when BOOD_NO_PACK=1. Called by the loader. */
+void bood_pack_grouped(bood_model_t *m);
 float bood_fp16_to_f32(uint16_t h);
 int   bood_ggml_block_size(uint32_t type);
 int   bood_ggml_type_size(uint32_t type);
