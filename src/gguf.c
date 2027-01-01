@@ -343,10 +343,8 @@ int bood_model_load(const char *path, bood_model_t **out,
     /* every weight we will actually read must be a supported type */
     const bood_tensor_t *out_w = m->output ? m->output : m->tok_embd;
     if (!bood_ggml_supported(out_w->type)) {
-        if (out_w->type == BOOD_GGML_Q4_K || out_w->type == BOOD_GGML_Q6_K)
-            FAIL("tensor '%s' uses a K-quant type this build does not support yet; "
-                 "use a Q4_0/Q8_0 GGUF build (see README roadmap)", out_w->name);
-        FAIL("unsupported tensor type %u for '%s'", out_w->type, out_w->name);
+        FAIL("unsupported tensor type %u for '%s' (supported: F32/F16, "
+             "Q4_0/Q4_1/Q5_0/Q5_1/Q8_0, Q2_K..Q6_K)", out_w->type, out_w->name);
     }
     for (uint32_t i = 0; i < m->n_layer; i++) {
         const bood_layer_t *L = &m->layers[i];
@@ -354,10 +352,8 @@ int bood_model_load(const char *path, bood_model_t **out,
                                       L->ffn_gate, L->ffn_up, L->ffn_down };
         for (size_t j = 0; j < sizeof(ws)/sizeof(ws[0]); j++) {
             if (!bood_ggml_supported(ws[j]->type)) {
-                if (ws[j]->type == BOOD_GGML_Q4_K || ws[j]->type == BOOD_GGML_Q6_K)
-                    FAIL("tensor '%s' uses a K-quant type this build does not support yet; "
-                         "use a Q4_0/Q8_0 GGUF build (see README roadmap)", ws[j]->name);
-                FAIL("unsupported tensor type %u for '%s'", ws[j]->type, ws[j]->name);
+                FAIL("unsupported tensor type %u for '%s' (supported: F32/F16, "
+                     "Q4_0/Q4_1/Q5_0/Q5_1/Q8_0, Q2_K..Q6_K)", ws[j]->type, ws[j]->name);
             }
         }
     }

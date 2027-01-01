@@ -25,9 +25,11 @@ enum {
     BOOD_GGML_Q5_0 = 6,
     BOOD_GGML_Q5_1 = 7,
     BOOD_GGML_Q8_0 = 8,
-    /* Q2_K..Q6_K (10..14) are recognised so we can give a precise
-       "download a Q4_0/Q8_0 build" error instead of garbage. */
+    /* K-quants: 256-element super-blocks (ggml-common.h layouts) */
+    BOOD_GGML_Q2_K = 10,
+    BOOD_GGML_Q3_K = 11,
     BOOD_GGML_Q4_K = 12,
+    BOOD_GGML_Q5_K = 13,
     BOOD_GGML_Q6_K = 14,
 };
 

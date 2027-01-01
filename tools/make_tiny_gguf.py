@@ -15,9 +15,12 @@ import struct
 import numpy as np
 
 ARCH = "qwen2"  # -> C engine AUTO rope = neox (matches reference.py)
+QK_NORM = False  # --qk-norm: emit attn_q_norm/attn_k_norm (Qwen3-style)
 NL, D, FF, NH, NKV, VOCAB, CTX = 4, 128, 256, 4, 2, 320, 512
 HEAD_DIM = D // NH
-T_F32, T_Q4_0, T_Q8_0 = 0, 2, 8
+T_F32, T_F16, T_Q4_0, T_Q8_0 = 0, 1, 2, 8
+T_Q2_K, T_Q3_K, T_Q4_K, T_Q5_K, T_Q6_K = 10, 11, 12, 13, 14
+K_QUANTS = ("q2_k", "q3_k", "q4_k", "q5_k", "q6_k")
 
 
 def byte_to_unicode():
@@ -57,6 +60,184 @@ def quantize_q4_0(w):
     return out.tobytes()
 
 
+def quantize_q4_k(w, qmax=15):
+    """Q4_K (qmax=15) / Q5_K (qmax=31): 8 sub-blocks of 32 per 256-block.
+
+    w: x = A*q - B per sub-block, A=d*sc, B=dmin*mn with 6-bit sc/mn.
+    Returns (bytes, blocksize). Q5_K needs an extra high-bit plane,
+    handled by quantize_q5_k via the same sub-block values.
+    """
+    rows, cols = w.shape
+    assert cols % 256 == 0
+    x = w.reshape(rows, cols // 256, 8, 32)
+    lo = x.min(axis=3)
+    hi = x.max(axis=3)
+    Bsub = np.where(lo < 0, -lo, 0.0)
+    Asub = np.where(lo < 0, (hi - lo) / qmax, hi / qmax)
+    d = Asub.max(axis=2) / 63.0
+    dm = Bsub.max(axis=2) / 63.0
+    sc = np.clip(np.round(Asub / np.where(d[:, :, None] == 0, 1, d[:, :, None])), 0, 63)
+    mn = np.clip(np.round(Bsub / np.where(dm[:, :, None] == 0, 1, dm[:, :, None])), 0, 63)
+    A = d[:, :, None] * sc
+    B = dm[:, :, None] * mn
+    q = np.where(A[:, :, :, None] == 0, 0,
+                 np.round((x + B[:, :, :, None]) / np.where(A[:, :, :, None] == 0, 1, A[:, :, :, None])))
+    q = np.clip(q, 0, qmax).astype(np.uint8)
+    # pack scale/min bytes (inverse of ggml get_scale_min_k4)
+    sb = np.zeros((rows, cols // 256, 12), dtype=np.uint8)
+    sci = sc.astype(np.uint8)
+    mni = mn.astype(np.uint8)
+    for j in range(4):
+        sb[:, :, j] = sci[:, :, j]
+        sb[:, :, j + 4] = mni[:, :, j]
+    for j in range(4, 8):
+        sb[:, :, j + 4] = (sci[:, :, j] & 0x0F) | ((mni[:, :, j] & 0x0F) << 4)
+        sb[:, :, j - 4] |= (sci[:, :, j] >> 4) << 6
+        sb[:, :, j] |= (mni[:, :, j] >> 4) << 6
+    # pack nibbles: sub-block pairs (2g, 2g+1) share 32 bytes (low/high)
+    qp = q.reshape(rows, cols // 256, 4, 2, 32)
+    packed = (qp[:, :, :, 0, :] | (qp[:, :, :, 1, :] << 4)).astype(np.uint8)
+    return d, dm, sb, packed, q
+
+
+def quantize_q4_k_bytes(w):
+    d, dm, sb, packed, _q = quantize_q4_k(w, 15)
+    rows, cols = w.shape
+    out = np.empty((rows, cols // 256, 144), dtype=np.uint8)
+    out[:, :, 0:2] = d.astype("<f2").view(np.uint8).reshape(rows, cols // 256, 2)
+    out[:, :, 2:4] = dm.astype("<f2").view(np.uint8).reshape(rows, cols // 256, 2)
+    out[:, :, 4:16] = sb
+    out[:, :, 16:144] = packed.reshape(rows, cols // 256, 128)
+    return out.tobytes()
+
+
+def quantize_q5_k(w):
+    d, dm, sb, packed, q = quantize_q4_k(w, 31)
+    rows, cols = w.shape
+    nsb = cols // 256
+    qh = np.zeros((rows, nsb, 32), dtype=np.uint8)
+    qhigh = (q >> 4) & 1
+    for g in range(4):
+        qh |= qhigh[:, :, 2 * g] << (2 * g)
+        qh |= qhigh[:, :, 2 * g + 1] << (2 * g + 1)
+    out = np.empty((rows, nsb, 176), dtype=np.uint8)
+    out[:, :, 0:2] = d.astype("<f2").view(np.uint8).reshape(rows, nsb, 2)
+    out[:, :, 2:4] = dm.astype("<f2").view(np.uint8).reshape(rows, nsb, 2)
+    out[:, :, 4:16] = sb
+    out[:, :, 16:48] = qh
+    out[:, :, 48:176] = packed.reshape(rows, nsb, 128)
+    return out.tobytes()
+
+
+def quantize_q6_k(w):
+    rows, cols = w.shape
+    assert cols % 256 == 0
+    nsb = cols // 256
+    x = w.reshape(rows, nsb, 16, 16)
+    scale = np.max(np.abs(x), axis=3) / 32.0
+    d = scale.max(axis=2) / 127.0
+    sc = np.clip(np.round(scale / np.where(d[:, :, None] == 0, 1, d[:, :, None])), 0, 127)
+    A = d[:, :, None] * sc
+    q = np.where(A[:, :, :, None] == 0, 0,
+                 np.round(x / np.where(A[:, :, :, None] == 0, 1, A[:, :, :, None])))
+    packed6 = (np.clip(q, -32, 31) + 32).astype(np.uint8).reshape(rows, nsb, 2, 4, 2, 16)
+    ql = np.zeros((rows, nsb, 128), dtype=np.uint8)
+    qh = np.zeros((rows, nsb, 64), dtype=np.uint8)
+    for h in range(2):
+        qlh = ql[:, :, h * 64:(h + 1) * 64]
+        qhh = qh[:, :, h * 32:(h + 1) * 32]
+        for gg in range(4):
+            elem32 = np.concatenate([packed6[:, :, h, gg, 0, :],
+                                     packed6[:, :, h, gg, 1, :]], axis=2)
+            seg = slice((gg % 2) * 32, (gg % 2) * 32 + 32)
+            if gg < 2:
+                qlh[:, :, seg] |= elem32 & 0x0F
+            else:
+                qlh[:, :, seg] |= (elem32 & 0x0F) << 4
+            qhh |= ((elem32 >> 4) & 3) << (2 * gg)
+        ql[:, :, h * 64:(h + 1) * 64] = qlh
+        qh[:, :, h * 32:(h + 1) * 32] = qhh
+    out = np.empty((rows, nsb, 210), dtype=np.uint8)
+    out[:, :, 0:128] = ql
+    out[:, :, 128:192] = qh
+    out[:, :, 192:208] = sc.astype(np.int8).view(np.uint8)
+    out[:, :, 208:210] = d.astype("<f2").view(np.uint8).reshape(rows, nsb, 2)
+    return out.tobytes()
+
+
+def quantize_q3_k(w):
+    rows, cols = w.shape
+    assert cols % 256 == 0
+    nsb = cols // 256
+    x = w.reshape(rows, nsb, 16, 16)
+    lo = x.min(axis=3)
+    hi = x.max(axis=3)
+    Asub = np.maximum(np.abs(lo) / 4.0, np.abs(hi) / 3.0)
+    d = Asub.max(axis=2) / 31.0
+    f = np.clip(np.round(Asub / np.where(d[:, :, None] == 0, 1, d[:, :, None])), 0, 31)
+    sbyte = (f + 32).astype(np.uint8)
+    A = d[:, :, None] * f
+    vals = np.where(A[:, :, :, None] == 0, 0,
+                    np.round(x / np.where(A[:, :, :, None] == 0, 1, A[:, :, :, None])))
+    vals = np.clip(vals, -4, 3).astype(np.int32)
+    qs = np.zeros((rows, nsb, 2, 32), dtype=np.uint8)
+    hm = np.zeros((rows, nsb, 32), dtype=np.uint8)
+    vseg = vals.reshape(rows, nsb, 2, 4, 2, 16)
+    for n in range(2):
+        for j in range(4):
+            for seg in range(2):
+                v = vseg[:, :, n, j, seg, :]
+                idx = slice(seg * 16, seg * 16 + 16)
+                qs[:, :, n, idx] |= ((v & 3) << (2 * j)).astype(np.uint8)
+                # 32 hmask bytes serve both 128-halves; bit plane continues
+                hm[:, :, idx] |= (((v >= 0).astype(np.uint8)) << (4 * n + j))
+    b = np.zeros((rows, nsb, 12), dtype=np.uint8)
+    for i in range(4):
+        b[:, :, i] = (sbyte[:, :, i] & 0x0F) | ((sbyte[:, :, 8 + i] & 0x0F) << 4)
+        b[:, :, 4 + i] = (sbyte[:, :, 4 + i] & 0x0F) | ((sbyte[:, :, 12 + i] & 0x0F) << 4)
+        b[:, :, 8 + i] = ((sbyte[:, :, i] >> 4) & 3) | (((sbyte[:, :, 4 + i] >> 4) & 3) << 2) | \
+                         (((sbyte[:, :, 8 + i] >> 4) & 3) << 4) | (((sbyte[:, :, 12 + i] >> 4) & 3) << 6)
+    out = np.empty((rows, nsb, 110), dtype=np.uint8)
+    out[:, :, 0:32] = hm
+    out[:, :, 32:96] = qs.reshape(rows, nsb, 64)
+    out[:, :, 96:108] = b
+    out[:, :, 108:110] = d.astype("<f2").view(np.uint8).reshape(rows, nsb, 2)
+    return out.tobytes()
+
+
+def quantize_q2_k(w):
+    rows, cols = w.shape
+    assert cols % 256 == 0
+    nsb = cols // 256
+    x = w.reshape(rows, nsb, 16, 16)
+    lo = x.min(axis=3)
+    hi = x.max(axis=3)
+    Bsub = np.where(lo < 0, -lo, 0.0)
+    Asub = np.where(lo < 0, (hi - lo) / 3.0, hi / 3.0)
+    d = Asub.max(axis=2) / 15.0
+    dm = Bsub.max(axis=2) / 15.0
+    sc = np.clip(np.round(Asub / np.where(d[:, :, None] == 0, 1, d[:, :, None])), 0, 15)
+    mn = np.clip(np.round(Bsub / np.where(dm[:, :, None] == 0, 1, dm[:, :, None])), 0, 15)
+    A = d[:, :, None] * sc
+    B = dm[:, :, None] * mn
+    q = np.where(A[:, :, :, None] == 0, 0,
+                 np.round((x + B[:, :, :, None]) / np.where(A[:, :, :, None] == 0, 1, A[:, :, :, None])))
+    q = np.clip(q, 0, 3).astype(np.uint8).reshape(rows, nsb, 2, 4, 2, 16)
+    qs = np.zeros((rows, nsb, 2, 32), dtype=np.uint8)
+    for n in range(2):
+        for j in range(4):
+            for seg in range(2):
+                idx = slice(seg * 16, seg * 16 + 16)
+                qs[:, :, n, idx] |= (q[:, :, n, j, seg, :] << (2 * j)).astype(np.uint8)
+    scales = (sc.astype(np.uint8) | (mn.astype(np.uint8) << 4))
+    out = np.empty((rows, nsb, 84), dtype=np.uint8)
+    out[:, :, 0:16] = scales
+    out[:, :, 16:80] = qs.reshape(rows, nsb, 64)
+    out[:, :, 80:82] = d.astype("<f2").view(np.uint8).reshape(rows, nsb, 2)
+    out[:, :, 82:84] = dm.astype("<f2").view(np.uint8).reshape(rows, nsb, 2)
+    return out.tobytes()
+
+
 def build_tensors(rng, quant):
     tensors = []
 
@@ -65,12 +246,32 @@ def build_tensors(rng, quant):
         return (rng.standard_normal((r, c)) * s).astype(np.float32)
 
     def add_mat(name, w):
-        if quant == "f32":
-            tensors.append((name, [w.shape[1], w.shape[0]], T_F32, w.astype("<f4").tobytes()))
-        elif quant == "q8_0":
-            tensors.append((name, [w.shape[1], w.shape[0]], T_Q8_0, quantize_q8_0(w)))
+        # Like real GGUF converters: K-quants need cols % 256 == 0,
+        # other rows fall back to Q8_0.
+        q = quant
+        if q in K_QUANTS and w.shape[1] % 256 != 0:
+            q = "q8_0"
+        dims = [w.shape[1], w.shape[0]]
+        if q == "f32":
+            tensors.append((name, dims, T_F32, w.astype("<f4").tobytes()))
+        elif q == "f16":
+            tensors.append((name, dims, T_F16, w.astype("<f2").tobytes()))
+        elif q == "q8_0":
+            tensors.append((name, dims, T_Q8_0, quantize_q8_0(w)))
+        elif q == "q4_0":
+            tensors.append((name, dims, T_Q4_0, quantize_q4_0(w)))
+        elif q == "q4_k":
+            tensors.append((name, dims, T_Q4_K, quantize_q4_k_bytes(w)))
+        elif q == "q5_k":
+            tensors.append((name, dims, T_Q5_K, quantize_q5_k(w)))
+        elif q == "q6_k":
+            tensors.append((name, dims, T_Q6_K, quantize_q6_k(w)))
+        elif q == "q3_k":
+            tensors.append((name, dims, T_Q3_K, quantize_q3_k(w)))
+        elif q == "q2_k":
+            tensors.append((name, dims, T_Q2_K, quantize_q2_k(w)))
         else:
-            tensors.append((name, [w.shape[1], w.shape[0]], T_Q4_0, quantize_q4_0(w)))
+            raise ValueError(q)
 
     def add_vec(name, v):
         tensors.append((name, [len(v)], T_F32, v.astype("<f4").tobytes()))
@@ -88,6 +289,11 @@ def build_tensors(rng, quant):
         add_mat(p + "attn_q.weight", mat(D, D))
         add_mat(p + "attn_k.weight", mat(kv_dim, D))
         add_mat(p + "attn_v.weight", mat(kv_dim, D))
+        if QK_NORM:
+            hw = (1.0 + 0.05 * rng.standard_normal(HEAD_DIM)).astype(np.float32)
+            add_vec(p + "attn_q_norm.weight", hw)
+            hw = (1.0 + 0.05 * rng.standard_normal(HEAD_DIM)).astype(np.float32)
+            add_vec(p + "attn_k_norm.weight", hw)
         add_mat(p + "attn_output.weight", mat(D, D))
         add_vec(p + "ffn_norm.weight", norm_w())
         add_mat(p + "ffn_gate.weight", mat(FF, D))
@@ -183,12 +389,29 @@ def write_gguf(path, tensors, tokens, types):
 
 
 def main():
+    global D, FF, HEAD_DIM, ARCH, QK_NORM
     ap = argparse.ArgumentParser()
-    ap.add_argument("--quant", choices=["f32", "q8_0", "q4_0"], default="f32")
+    ap.add_argument("--quant", choices=["f32", "f16", "q8_0", "q4_0"] + list(K_QUANTS),
+                    default="f32")
+    ap.add_argument("--arch", choices=["qwen2", "qwen3", "llama"], default="qwen2",
+                    help="architecture string (llama -> AUTO interleaved RoPE)")
+    ap.add_argument("--qk-norm", action="store_true",
+                    help="emit attn_q_norm/attn_k_norm tensors (Qwen3-style)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--d", type=int, default=None,
+                    help="embedding dim override (K-quants need d %% 256 == 0 "
+                         "for every matrix to be stored as K; else Q8_0 fallback)")
+    ap.add_argument("--ff", type=int, default=None, help="feed-forward dim override")
     ap.add_argument("--name", default=None, help="output model name (default: quant)")
     args = ap.parse_args()
+    ARCH = args.arch
+    QK_NORM = args.qk_norm
+    if args.d:
+        D = args.d
+        HEAD_DIM = D // NH
+    if args.ff:
+        FF = args.ff
     rng = np.random.default_rng(args.seed)
     tensors = build_tensors(rng, args.quant)
     b2u = byte_to_unicode()
