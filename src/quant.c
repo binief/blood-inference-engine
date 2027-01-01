@@ -2193,64 +2193,106 @@ static void matmat_q4_0_grouped(const bood_tensor_t *w, const float *x, float *y
 static void matmat_q8_0_grouped(const bood_tensor_t *w, const float *x, float *y,
                                 uint32_t ntok, int64_t nrow, int64_t ncol);
 
+/* prep/dot abstraction so tile bodies need no preprocessor branches */
+typedef struct { __m256i v[2]; } q4wp_t;
+static inline q4wp_t q4_prep(const uint8_t *qw) {
+    q4wp_t r;
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+    r.v[0] = prep_q4_0_vnni(qw); r.v[1] = _mm256_setzero_si256();
+#else
+    prep_q4_0_avx2(qw, &r.v[0], &r.v[1]);
+#endif
+    return r;
+}
+static inline __m256i q4_dot(q4wp_t wp, __m256i qxv, const int8_t *qxptr) {
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+    (void)qxptr;
+    return _mm256_dpbusd_epi32(_mm256_setzero_si256(), wp.v[0], qxv);
+#else
+    (void)qxv;
+    return dotvec_epi16_avx2(wp.v[0], wp.v[1], qxptr);
+#endif
+}
+
+/* Fixed-token-size grouped tiles: acc[RT][NT] stays in registers when
+   RT*NT is small (the shipped kernel's accv[32] stack array caps it at
+   ~89 GFLOPS; a variable-bound tile loop spills the same way, hence
+   one generated function per (NT, RT)). RT<4 splits each 4-row group
+   into sub-tiles — weights still stream once, activations re-read
+   from L1. Sizes: NT=8/RT=4 for prefill chunks (measured best there),
+   RT=2 for odd small NT (speculation batches), RT=4 for NT<=4. */
+#define DEF_Q4_TILE(NT, RT) \
+static void tile_q4_##NT##_##RT(const uint8_t *W, const float *S, const int8_t *qx, \
+                         const float *qs, const int32_t *qsum, int64_t nb, \
+                         int64_t ng, uint32_t tb, float *y, int64_t nrow) { \
+    _Pragma("omp parallel for schedule(static) if(ng >= 128)") \
+    for (int64_t g = 0; g < ng; g++) { \
+        const uint8_t *wg = W + (size_t)g * nb * BOOD_GROUP * 18; \
+        const float *sg = S + (size_t)g * nb * BOOD_GROUP; \
+        for (int rb = 0; rb < BOOD_GROUP; rb += RT) { \
+            __m256 acc[RT][NT]; float corr[RT][NT]; \
+            for (int r = 0; r < RT; r++) \
+                for (int t = 0; t < NT; t++) { acc[r][t] = _mm256_setzero_ps(); corr[r][t] = 0.0f; } \
+            for (int64_t b = 0; b < nb; b++) { \
+                const uint8_t *wb = wg + (size_t)b * BOOD_GROUP * 18; \
+                const float *sb = sg + (size_t)b * BOOD_GROUP; \
+                __m256i qxv[NT]; \
+                for (int t = 0; t < NT; t++) \
+                    qxv[t] = _mm256_loadu_si256((const __m256i *)(qx + ((size_t)(tb + t) * nb + b) * 32)); \
+                for (int r = 0; r < RT; r++) { \
+                    q4wp_t wp = q4_prep(wb + (rb + r) * 18 + 2); \
+                    float dw = sb[rb + r]; \
+                    for (int t = 0; t < NT; t++) { \
+                        size_t tok = (size_t)(tb + t) * (size_t)nb + (size_t)b; \
+                        __m256i dv = q4_dot(wp, qxv[t], qx + tok * 32); \
+                        float sc = dw * qs[tok]; \
+                        acc[r][t] = fmadd256_ps(_mm256_set1_ps(sc), _mm256_cvtepi32_ps(dv), acc[r][t]); \
+                        corr[r][t] -= sc * GRP_CORR_Q4_0 * (float)qsum[tok]; \
+                    } \
+                } \
+            } \
+            for (int r = 0; r < RT; r++) \
+                for (int t = 0; t < NT; t++) \
+                    y[(size_t)(tb + t) * (size_t)nrow + g * BOOD_GROUP + rb + r] = \
+                        hsum256(acc[r][t]) + corr[r][t]; \
+        } \
+    } \
+}
+DEF_Q4_TILE(1, 4)
+DEF_Q4_TILE(2, 4)
+DEF_Q4_TILE(3, 2)
+DEF_Q4_TILE(4, 4)
+DEF_Q4_TILE(5, 2)
+DEF_Q4_TILE(6, 2)
+DEF_Q4_TILE(7, 1)
+DEF_Q4_TILE(8, 4)
+
 static void matmat_q4_0_grouped(const bood_tensor_t *w, const float *x, float *y,
                                 uint32_t ntok, int64_t nrow, int64_t ncol) {
-    uint32_t full = ntok & ~7u;
-    if (full) {
-        int8_t *qx; float *qs; int32_t *qsum; int64_t nb;
-        quantize_act_batch(x, ncol, full, &qx, &qs, &qsum, &nb);
-        int64_t ng = nrow / BOOD_GROUP;
-        const uint8_t *W = (const uint8_t *)w->packed;
-        const float *S = w->packed_sc;
-        #pragma omp parallel for schedule(static) if(ng >= 128)
-        for (int64_t g = 0; g < ng; g++) {
-            const uint8_t *wg = W + (size_t)g * nb * BOOD_GROUP * 18;
-            const float *sg = S + (size_t)g * nb * BOOD_GROUP;
-            for (uint32_t tb = 0; tb < full; tb += 8) {
-                __m256 acc[BOOD_GROUP][8]; float corr[BOOD_GROUP][8];
-                for (int r = 0; r < BOOD_GROUP; r++)
-                    for (int t = 0; t < 8; t++) { acc[r][t] = _mm256_setzero_ps(); corr[r][t] = 0.0f; }
-                for (int64_t b = 0; b < nb; b++) {
-                    const uint8_t *wb = wg + (size_t)b * BOOD_GROUP * 18;
-                    const float *sb = sg + (size_t)b * BOOD_GROUP;
-                    __m256i qxv[8];
-                    for (int t = 0; t < 8; t++)
-                        qxv[t] = _mm256_loadu_si256((const __m256i *)(qx + ((size_t)(tb + t) * nb + b) * 32));
-                    for (int r = 0; r < BOOD_GROUP; r++) {
-                        float dw = sb[r];
-#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
-                        __m256i wp = prep_q4_0_vnni(wb + r * 18 + 2);
-                        for (int t = 0; t < 8; t++) {
-                            size_t tok = (size_t)(tb + t) * (size_t)nb + (size_t)b;
-                            __m256i dv = _mm256_dpbusd_epi32(_mm256_setzero_si256(), wp, qxv[t]);
-                            float sc = dw * qs[tok];
-                            acc[r][t] = fmadd256_ps(_mm256_set1_ps(sc), _mm256_cvtepi32_ps(dv), acc[r][t]);
-                            corr[r][t] -= sc * GRP_CORR_Q4_0 * (float)qsum[tok];
-                        }
-#else
-                        __m256i wp0, wp1;
-                        prep_q4_0_avx2(wb + r * 18 + 2, &wp0, &wp1);
-                        for (int t = 0; t < 8; t++) {
-                            size_t tok = (size_t)(tb + t) * (size_t)nb + (size_t)b;
-                            __m256i dv = dotvec_epi16_avx2(wp0, wp1, qx + tok * 32);
-                            float sc = dw * qs[tok];
-                            acc[r][t] = fmadd256_ps(_mm256_set1_ps(sc), _mm256_cvtepi32_ps(dv), acc[r][t]);
-                            corr[r][t] -= sc * GRP_CORR_Q4_0 * (float)qsum[tok];
-                        }
-#endif
-                    }
-                }
-                for (int r = 0; r < BOOD_GROUP; r++)
-                    for (int t = 0; t < 8; t++)
-                        y[(size_t)(tb + t) * (size_t)nrow + g * BOOD_GROUP + r] =
-                            hsum256(acc[r][t]) + corr[r][t];
-            }
+    int8_t *qx; float *qs; int32_t *qsum; int64_t nb;
+    quantize_act_batch(x, ncol, ntok, &qx, &qs, &qsum, &nb);
+    int64_t ng = nrow / BOOD_GROUP;
+    const uint8_t *W = (const uint8_t *)w->packed;
+    const float *S = w->packed_sc;
+    /* single pass per <=8-token tile: exact-size tile for the tail so
+       a small speculation batch streams each weight once */
+    uint32_t tb = 0;
+    while (tb < ntok) {
+        uint32_t rem = ntok - tb;
+        if (rem >= 8) { tile_q4_8_4(W, S, qx, qs, qsum, nb, ng, tb, y, nrow); tb += 8; continue; }
+        switch (rem) {
+        case 7: tile_q4_7_1(W, S, qx, qs, qsum, nb, ng, tb, y, nrow); break;
+        case 6: tile_q4_6_2(W, S, qx, qs, qsum, nb, ng, tb, y, nrow); break;
+        case 5: tile_q4_5_2(W, S, qx, qs, qsum, nb, ng, tb, y, nrow); break;
+        case 4: tile_q4_4_4(W, S, qx, qs, qsum, nb, ng, tb, y, nrow); break;
+        case 3: tile_q4_3_2(W, S, qx, qs, qsum, nb, ng, tb, y, nrow); break;
+        case 2: tile_q4_2_4(W, S, qx, qs, qsum, nb, ng, tb, y, nrow); break;
+        default: tile_q4_1_4(W, S, qx, qs, qsum, nb, ng, tb, y, nrow); break;
         }
+        break;
     }
-    if (full < ntok)
-        matmat_q4_0(w, x + (size_t)full * (size_t)ncol,
-                    y + (size_t)full * (size_t)nrow, ntok - full, nrow, ncol);
 }
+
 
 static void matmat_q8_0_grouped(const bood_tensor_t *w, const float *x, float *y,
                                 uint32_t ntok, int64_t nrow, int64_t ncol) {

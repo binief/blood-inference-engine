@@ -263,8 +263,19 @@ bood_session_t *bood_session_new(bood_model_t *m, uint32_t n_ctx,
     uint32_t q_dim = m->n_head * m->head_dim;
     uint32_t q_buf = q_dim > m->n_embd ? q_dim : m->n_embd; /* q reused for n_embd-wide outputs too */
     size_t kv_size = (size_t)m->n_layer * n_ctx * kv_dim;
-    s->kv_k = (float *)calloc(kv_size, sizeof(float));
-    s->kv_v = (float *)calloc(kv_size, sizeof(float));
+    { const char *kve = getenv("BOOD_KV_Q8"); s->kv_quant = (kve && atoi(kve) != 0) ? 8 : 0; }
+    if (s->kv_quant == 8) {
+        size_t kv_scales = (size_t)m->n_layer * m->n_head_kv * n_ctx;
+        s->kv_kq = (int8_t *)malloc(kv_size);
+        s->kv_vq = (int8_t *)malloc(kv_size);
+        s->kv_ks = (float *)malloc(kv_scales * sizeof(float));
+        s->kv_vs = (float *)malloc(kv_scales * sizeof(float));
+        s->k_deq = (float *)malloc(m->head_dim * sizeof(float));
+        s->v_deq = (float *)malloc(m->head_dim * sizeof(float));
+    } else {
+        s->kv_k = (float *)calloc(kv_size, sizeof(float));
+        s->kv_v = (float *)calloc(kv_size, sizeof(float));
+    }
     s->x = (float *)malloc(m->n_embd * sizeof(float));
     s->x_norm = (float *)malloc(m->n_embd * sizeof(float));
     s->q = (float *)malloc((size_t)q_buf * sizeof(float));
@@ -299,7 +310,10 @@ bood_session_t *bood_session_new(bood_model_t *m, uint32_t n_ctx,
                     powf(m->rope_freq_base, -(float)(2 * i) / (float)m->rope_dim);
     }
 
-    if (!s->kv_k || !s->kv_v || !s->x || !s->x_norm || !s->q || !s->k || !s->v ||
+    if (((s->kv_quant == 8 && (!s->kv_kq || !s->kv_vq || !s->kv_ks || !s->kv_vs ||
+                               !s->k_deq || !s->v_deq)) ||
+         (s->kv_quant == 0 && (!s->kv_k || !s->kv_v))) ||
+        !s->x || !s->x_norm || !s->q || !s->k || !s->v ||
         !s->attn || !s->attn_scores || !s->ff_gate || !s->ff_up || !s->ff_mid ||
         !s->logits || !s->bx || !s->bx_norm || !s->bq || !s->bk || !s->bv ||
         !s->battn || !s->bff_gate || !s->bff_up || !s->bff_mid ||
@@ -314,6 +328,8 @@ bood_session_t *bood_session_new(bood_model_t *m, uint32_t n_ctx,
 void bood_session_free(bood_session_t *s) {
     if (!s) return;
     free(s->kv_k); free(s->kv_v);
+    free(s->kv_kq); free(s->kv_vq); free(s->kv_ks); free(s->kv_vs);
+    free(s->k_deq); free(s->v_deq); free(s->blogits);
     free(s->x); free(s->x_norm); free(s->q); free(s->k); free(s->v);
     free(s->attn); free(s->attn_scores);
     free(s->ff_gate); free(s->ff_up); free(s->ff_mid); free(s->logits);
@@ -322,6 +338,82 @@ void bood_session_free(bood_session_t *s) {
     free(s->battn); free(s->bff_gate); free(s->bff_up); free(s->bff_mid);
     free(s->rope_inv_freq); free(s->rope_cos); free(s->rope_sin);
     free(s);
+}
+
+/* KV cache access (head-major). Slice index within a layer:
+   ((kvh * n_ctx) + pos) * head_dim. F32 mode memcpy's; Q8 mode
+   quantizes per slice on store and dequantizes into scratch on load. */
+static inline size_t kv_slice_off(const bood_model_t *m, const bood_session_t *s,
+                                  uint32_t il, uint32_t kvh, uint32_t pos) {
+    return (((size_t)il * m->n_head_kv + kvh) * s->n_ctx + pos) * m->head_dim;
+}
+static inline size_t kv_scale_off(const bood_model_t *m, const bood_session_t *s,
+                                  uint32_t il, uint32_t kvh, uint32_t pos) {
+    return ((size_t)il * m->n_head_kv + kvh) * s->n_ctx + pos;
+}
+static void kv_store_k(bood_session_t *s, uint32_t il, uint32_t kvh, uint32_t pos,
+                       const float *src) {
+    if (s->kv_quant != 8) {
+        bood_model_t *m = s->model;
+        memcpy(s->kv_k + kv_slice_off(m, s, il, kvh, pos), src,
+               m->head_dim * sizeof(float));
+        return;
+    }
+    bood_model_t *m = s->model;
+    uint32_t hd = m->head_dim;
+    float amax = 0.0f;
+    for (uint32_t i = 0; i < hd; i++) { float a = fabsf(src[i]); if (a > amax) amax = a; }
+    float scale = amax > 0.0f ? amax / 127.0f : 1.0f;
+    s->kv_ks[kv_scale_off(m, s, il, kvh, pos)] = scale;
+    int8_t *dst = s->kv_kq + kv_slice_off(m, s, il, kvh, pos);
+    float inv = 1.0f / scale;
+    for (uint32_t i = 0; i < hd; i++) {
+        float v = roundf(src[i] * inv);
+        if (v > 127.0f) v = 127.0f;
+        if (v < -127.0f) v = -127.0f;
+        dst[i] = (int8_t)v;
+    }
+}
+static void kv_store_v(bood_session_t *s, uint32_t il, uint32_t kvh, uint32_t pos,
+                       const float *src) {
+    if (s->kv_quant != 8) {
+        bood_model_t *m = s->model;
+        memcpy(s->kv_v + kv_slice_off(m, s, il, kvh, pos), src,
+               m->head_dim * sizeof(float));
+        return;
+    }
+    bood_model_t *m = s->model;
+    uint32_t hd = m->head_dim;
+    float amax = 0.0f;
+    for (uint32_t i = 0; i < hd; i++) { float a = fabsf(src[i]); if (a > amax) amax = a; }
+    float scale = amax > 0.0f ? amax / 127.0f : 1.0f;
+    s->kv_vs[kv_scale_off(m, s, il, kvh, pos)] = scale;
+    int8_t *dst = s->kv_vq + kv_slice_off(m, s, il, kvh, pos);
+    float inv = 1.0f / scale;
+    for (uint32_t i = 0; i < hd; i++) {
+        float v = roundf(src[i] * inv);
+        if (v > 127.0f) v = 127.0f;
+        if (v < -127.0f) v = -127.0f;
+        dst[i] = (int8_t)v;
+    }
+}
+static const float *kv_load_k(const bood_session_t *s, uint32_t il, uint32_t kvh,
+                              uint32_t pos) {
+    bood_model_t *m = s->model;
+    if (s->kv_quant != 8) return s->kv_k + kv_slice_off(m, s, il, kvh, pos);
+    float scale = s->kv_ks[kv_scale_off(m, s, il, kvh, pos)];
+    const int8_t *src = s->kv_kq + kv_slice_off(m, s, il, kvh, pos);
+    for (uint32_t i = 0; i < m->head_dim; i++) s->k_deq[i] = (float)src[i] * scale;
+    return s->k_deq;
+}
+static const float *kv_load_v(const bood_session_t *s, uint32_t il, uint32_t kvh,
+                              uint32_t pos) {
+    bood_model_t *m = s->model;
+    if (s->kv_quant != 8) return s->kv_v + kv_slice_off(m, s, il, kvh, pos);
+    float scale = s->kv_vs[kv_scale_off(m, s, il, kvh, pos)];
+    const int8_t *src = s->kv_vq + kv_slice_off(m, s, il, kvh, pos);
+    for (uint32_t i = 0; i < m->head_dim; i++) s->v_deq[i] = (float)src[i] * scale;
+    return s->v_deq;
 }
 
 int bood_eval_token(bood_session_t *s, int32_t token, uint32_t pos,
@@ -381,10 +473,10 @@ int bood_eval_token(bood_session_t *s, int32_t token, uint32_t pos,
         }
         PROF_REC(s, BOOD_P_ROPE);
 
-        float *K = s->kv_k + ((size_t)il * s->n_ctx) * kv_dim;
-        float *V = s->kv_v + ((size_t)il * s->n_ctx) * kv_dim;
-        memcpy(K + (size_t)pos * kv_dim, s->k, kv_dim * sizeof(float));
-        memcpy(V + (size_t)pos * kv_dim, s->v, kv_dim * sizeof(float));
+        for (uint32_t kvh = 0; kvh < m->n_head_kv; kvh++) {
+            kv_store_k(s, il, kvh, pos, s->k + kvh * head_dim);
+            kv_store_v(s, il, kvh, pos, s->v + kvh * head_dim);
+        }
 
         memset(s->attn, 0, (size_t)q_dim * sizeof(float));
         float scale = 1.0f / sqrtf((float)head_dim);
@@ -394,7 +486,7 @@ int bood_eval_token(bood_session_t *s, int32_t token, uint32_t pos,
             float *scores = s->attn_scores;
             float mx = -INFINITY;
             for (uint32_t t = 0; t <= pos; t++) {
-                const float *kt = K + (size_t)t * kv_dim + kvh * head_dim;
+                const float *kt = kv_load_k(s, il, kvh, t);
                 float d = dot_f32(qh, kt, head_dim) * scale;
                 scores[t] = d;
                 if (d > mx) mx = d;
@@ -405,7 +497,7 @@ int bood_eval_token(bood_session_t *s, int32_t token, uint32_t pos,
             for (uint32_t t = 0; t <= pos; t++) {
                 float p = scores[t] * inv;
                 if (p == 0.0f) continue;
-                const float *vt = V + (size_t)t * kv_dim + kvh * head_dim;
+                const float *vt = kv_load_v(s, il, kvh, t);
                 axpy_f32(oh, p, vt, head_dim);
             }
         }
@@ -448,9 +540,15 @@ int bood_eval_token(bood_session_t *s, int32_t token, uint32_t pos,
    and the output projection is computed only for the last token of the
    whole sequence (the only logits a caller can use). Attention is
    still causal: token t attends to positions <= pos0+t. */
-int bood_eval_prompt(bood_session_t *s, const int32_t *tokens,
-                     uint32_t n_tokens, uint32_t pos0,
-                     const float **logits_out) {
+/* Internal impl: when all_logits != NULL it must point to
+   [n_tokens][vocab] floats and receives the logits of EVERY evaluated
+   position (used by lookup speculation to verify drafts in one batch);
+   *logits_out then aliases s->logits holding the last token's row.
+   When NULL, behavior is exactly the historical bood_eval_prompt. */
+static int eval_prompt_impl(bood_session_t *s, const int32_t *tokens,
+                            uint32_t n_tokens, uint32_t pos0,
+                            float *all_logits,
+                            const float **logits_out) {
     if (!s || !tokens || n_tokens == 0 || !logits_out) return -1;
     bood_model_t *m = s->model;
     if ((uint64_t)pos0 + n_tokens > s->n_ctx) return -1;
@@ -484,8 +582,6 @@ int bood_eval_prompt(bood_session_t *s, const int32_t *tokens,
 
         for (uint32_t il = 0; il < m->n_layer; il++) {
             const bood_layer_t *L = &m->layers[il];
-            float *K = s->kv_k + ((size_t)il * s->n_ctx) * kv_dim;
-            float *V = s->kv_v + ((size_t)il * s->n_ctx) * kv_dim;
 
             /* ---- attention ---- */
             for (uint32_t t = 0; t < T; t++)
@@ -525,10 +621,12 @@ int bood_eval_prompt(bood_session_t *s, const int32_t *tokens,
                         rope_apply_cached(s->bk + (size_t)t * kv_dim + h * head_dim,
                                           ct, st, m->rope_dim, s->rope_mode);
                 }
-                memcpy(K + (size_t)(base + t) * kv_dim,
-                       s->bk + (size_t)t * kv_dim, kv_dim * sizeof(float));
-                memcpy(V + (size_t)(base + t) * kv_dim,
-                       s->bv + (size_t)t * kv_dim, kv_dim * sizeof(float));
+                for (uint32_t kvh = 0; kvh < m->n_head_kv; kvh++) {
+                    kv_store_k(s, il, kvh, base + t,
+                               s->bk + (size_t)t * kv_dim + kvh * head_dim);
+                    kv_store_v(s, il, kvh, base + t,
+                               s->bv + (size_t)t * kv_dim + kvh * head_dim);
+                }
             }
             PROF_REC(s, BOOD_P_GLUE); /* biases, qk-norms, rope_apply, KV memcpy */
 
@@ -542,7 +640,7 @@ int bood_eval_prompt(bood_session_t *s, const int32_t *tokens,
                     float *scores = s->attn_scores;
                     float mx = -INFINITY;
                     for (uint32_t tt = 0; tt <= pos; tt++) {
-                        const float *kt = K + (size_t)tt * kv_dim + kvh * head_dim;
+                        const float *kt = kv_load_k(s, il, kvh, tt);
                         float d = dot_f32(qh, kt, head_dim) * scale;
                         scores[tt] = d;
                         if (d > mx) mx = d;
@@ -553,7 +651,7 @@ int bood_eval_prompt(bood_session_t *s, const int32_t *tokens,
                     for (uint32_t tt = 0; tt <= pos; tt++) {
                         float p = scores[tt] * inv;
                         if (p == 0.0f) continue;
-                        const float *vt = V + (size_t)tt * kv_dim + kvh * head_dim;
+                        const float *vt = kv_load_v(s, il, kvh, tt);
                         axpy_f32(oh, p, vt, head_dim);
                     }
                 }
@@ -592,8 +690,26 @@ int bood_eval_prompt(bood_session_t *s, const int32_t *tokens,
             PROF_REC(s, BOOD_P_GLUE);
         }
 
+        if (all_logits) {
+            const bood_tensor_t *out_w = m->output ? m->output : m->tok_embd;
+            if (!s->blogits) {
+                s->blogits = (float *)malloc((size_t)s->batch_cap *
+                                             m->vocab_size * sizeof(float));
+                if (!s->blogits) return -1;
+            }
+            for (uint32_t t = 0; t < T; t++)
+                rmsnorm(s->bx + (size_t)t * n_embd,
+                        (const float *)m->output_norm->data,
+                        s->bx_norm + (size_t)t * n_embd, n_embd, m->rms_eps);
+            PROF_REC(s, BOOD_P_NORM);
+            bood_matmat(out_w, s->bx_norm, s->blogits, T);
+            PROF_REC(s, BOOD_P_MATMUL);
+            memcpy(all_logits + (size_t)done * m->vocab_size,
+                   s->blogits, (size_t)T * m->vocab_size * sizeof(float));
+        }
+
         done += T;
-        if (done >= n_tokens) {
+        if (!all_logits && done >= n_tokens) {
             /* logits for the last token of the whole prompt only */
             rmsnorm(s->bx + (size_t)(T - 1) * n_embd,
                     (const float *)m->output_norm->data, s->x_norm,
@@ -605,9 +721,20 @@ int bood_eval_prompt(bood_session_t *s, const int32_t *tokens,
             *logits_out = s->logits;
         }
     }
+    if (all_logits) {
+        memcpy(s->logits, all_logits + (size_t)(n_tokens - 1) * m->vocab_size,
+               m->vocab_size * sizeof(float));
+        *logits_out = s->logits;
+    }
     PROF_END(s);
     s->prof.prompt_calls++;
     return 0;
+}
+
+int bood_eval_prompt(bood_session_t *s, const int32_t *tokens,
+                     uint32_t n_tokens, uint32_t pos0,
+                     const float **logits_out) {
+    return eval_prompt_impl(s, tokens, n_tokens, pos0, NULL, logits_out);
 }
 
 /* ---- Phase-0 profiling (BOOD_PROFILE=1) --------------------------------
@@ -759,4 +886,138 @@ uint32_t bood_sample(const float *logits_in, uint32_t vocab,
     uint32_t result = (uint32_t)cands[pick].id;
     free(cands);
     return result;
+}
+
+/* ---- lookup (ngram) speculative decoding, greedy -----------------------
+   Draft = tokens following an earlier occurrence of the current suffix
+   (longest match wins, ngram length 3..10, searched nearest-first).
+   Verification evaluates [pending, drafts...] as one batch; accepted
+   prefix = longest draft prefix matching per-position argmax. KV slots
+   of rejected drafts are overwritten by the next round's batch, which
+   starts at the first wrong position — no explicit rollback needed. */
+static int find_draft(const int32_t *hist, uint32_t n,
+                      int32_t *out, int maxd) {
+    if (n < 4 || maxd <= 0) return 0;
+    uint32_t maxL = n - 1 < 10 ? n - 1 : 10;
+    for (uint32_t L = maxL; L >= 3; L--) {
+        const int32_t *pat = hist + (n - L);
+        for (int64_t j = (int64_t)n - (int64_t)L - 1; j >= 0; j--) {
+            if (hist[j] != pat[0]) continue;
+            uint32_t i = 1;
+            while (i < L && hist[j + i] == pat[i]) i++;
+            if (i == L) {
+                int cnt = 0;
+                while (cnt < maxd && (uint32_t)(j + L + cnt) < n) {
+                    out[cnt] = hist[j + L + cnt];
+                    cnt++;
+                }
+                return cnt;
+            }
+        }
+        if (L == 3) break;
+    }
+    return 0;
+}
+
+static uint32_t argmax_f32(const float *v, uint32_t n) {
+    uint32_t b = 0;
+    for (uint32_t i = 1; i < n; i++) if (v[i] > v[b]) b = i;
+    return b;
+}
+
+int bood_generate_spec(bood_session_t *s, const int32_t *prompt,
+                       uint32_t n_prompt, int max_new,
+                       const bood_sample_params_t *sp, uint64_t *rng,
+                       int draft_max, int32_t *out_tokens,
+                       uint64_t *stats, double *prefill_s, double *decode_s) {
+    bood_model_t *m = s->model;
+    if (!s || !out_tokens || max_new <= 0) return -1;
+    if (draft_max < 1) draft_max = 1;
+    if (draft_max > 32) draft_max = 32;
+    uint64_t st[3] = {0, 0, 0};
+    double t0 = prof_now_ns_early();
+    const float *logits = NULL;
+    uint32_t hist_cap = n_prompt + (uint32_t)max_new + (uint32_t)draft_max + 2;
+    int32_t *hist = (int32_t *)malloc(hist_cap * sizeof(int32_t));
+    if (!hist) return -1;
+    if (n_prompt > 0) {
+        memcpy(hist, prompt, n_prompt * sizeof(int32_t));
+        if (eval_prompt_impl(s, prompt, n_prompt, 0, NULL, &logits) != 0) {
+            free(hist); return -1;
+        }
+    }
+    double t1 = prof_now_ns_early();
+    if (prefill_s) *prefill_s = (t1 - t0) * 1e-9;
+    uint32_t hist_n = n_prompt;
+    int out_n = 0;
+    int32_t eos = m->eos_id;
+
+    if (sp->temp != 0.0f || n_prompt == 0) {
+        /* sampled path: plain decode (draft verification is greedy) */
+        while (out_n < max_new && logits) {
+            int32_t tok = (int32_t)bood_sample(logits, m->vocab_size, sp,
+                                               hist, hist_n, rng);
+            if (tok == eos) break;
+            out_tokens[out_n++] = tok;
+            hist[hist_n++] = tok;
+            if (out_n >= max_new) break;
+            if (bood_eval_token(s, tok, n_prompt + (uint32_t)out_n - 1,
+                                &logits) != 0) break;
+        }
+        if (stats) memcpy(stats, st, sizeof(st));
+        if (decode_s) *decode_s = (prof_now_ns_early() - t1) * 1e-9;
+        free(hist);
+        return out_n;
+    }
+
+    float *all_logits = (float *)malloc((size_t)(draft_max + 1) *
+                                        m->vocab_size * sizeof(float));
+    int32_t *draft = (int32_t *)malloc(sizeof(int32_t) * draft_max);
+    if (!all_logits || !draft) { free(all_logits); free(draft); free(hist); return -1; }
+
+    int32_t pending = (int32_t)argmax_f32(logits, m->vocab_size);
+    int done = 0;
+    while (out_n < max_new && !done) {
+        int32_t nt = pending;
+        if (nt == eos) break;
+        out_tokens[out_n++] = nt;
+        hist[hist_n++] = nt;
+        if (out_n >= max_new) break;
+        uint32_t pos = hist_n - 1; /* position of nt (unevaluated) */
+        if (pos >= s->n_ctx) break;
+        int k = find_draft(hist, hist_n, draft, draft_max);
+        if (pos + 1 + (uint32_t)k > s->n_ctx)
+            k = (int)(s->n_ctx - pos - 1);
+        if (k < 0) k = 0;
+        /* batch = [nt, draft...] (drafts live in their own buffer) */
+        int32_t batch[33];
+        batch[0] = nt;
+        for (int i = 0; i < k; i++) batch[1 + i] = draft[i];
+        if (eval_prompt_impl(s, batch, (uint32_t)k + 1, pos,
+                             all_logits, &logits) != 0) {
+            done = 1; break;
+        }
+        st[0]++; st[1] += (uint64_t)k;
+        int m_acc = 0;
+        while (m_acc < k) {
+            uint32_t pred = argmax_f32(all_logits + (size_t)m_acc * m->vocab_size,
+                                       m->vocab_size);
+            if ((int32_t)pred != draft[m_acc]) break;
+            m_acc++;
+        }
+        st[2] += (uint64_t)m_acc;
+        for (int i = 0; i < m_acc && out_n < max_new; i++) {
+            if (draft[i] == eos) { done = 1; break; }
+            out_tokens[out_n++] = draft[i];
+            hist[hist_n++] = draft[i];
+        }
+        if (done || out_n >= max_new) break;
+        pending = (int32_t)argmax_f32(all_logits + (size_t)m_acc * m->vocab_size,
+                                      m->vocab_size);
+    }
+    if (stats) memcpy(stats, st, sizeof(st));
+    s->spec_stats[0] += st[0]; s->spec_stats[1] += st[1]; s->spec_stats[2] += st[2];
+    if (decode_s) *decode_s = (prof_now_ns_early() - t1) * 1e-9;
+    free(all_logits); free(draft); free(hist);
+    return out_n;
 }

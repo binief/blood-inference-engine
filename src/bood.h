@@ -199,8 +199,20 @@ typedef struct bood_session {
         uint64_t prompt_calls; /* prefill calls timed */
     } prof;
 
-    float *kv_k; /* [n_layer][n_ctx][n_kv_dim] */
+    /* KV cache, head-major: [n_layer][n_head_kv][n_ctx][head_dim] so
+       each head's K/V stream is contiguous (the old [pos][kv_dim]
+       layout made attention gather strided head slices). Exactly one
+       representation is allocated, selected by kv_quant:
+         0 = F32 in kv_k/kv_v (above)
+         8 = per-(layer,head,pos) symmetric Q8_0 in kv_kq/kv_vq with
+             fp32 scales kv_ks/kv_vs; reads dequantize into k_deq/v_deq.
+       kv_quant is chosen at session creation (BOOD_KV_Q8=1). */
+    float *kv_k; /* [n_layer][n_ctx][n_kv_dim] elements, head-major order */
     float *kv_v;
+    int      kv_quant; /* 0 = F32, 8 = Q8_0 KV */
+    int8_t  *kv_kq, *kv_vq;
+    float   *kv_ks, *kv_vs;
+    float   *k_deq, *v_deq; /* [head_dim] dequant scratch */
     /* scratch (no allocation in the decode loop) */
     float *x, *x_norm, *q, *k, *v, *attn, *attn_scores;
     float *ff_gate, *ff_up, *ff_mid, *logits;
@@ -217,6 +229,8 @@ typedef struct bood_session {
        across every head and layer at that position. */
     float *rope_inv_freq; /* [rope_dim/2] */
     float *rope_cos, *rope_sin; /* [batch_cap][rope_dim/2] */
+    float *blogits; /* [batch_cap][vocab] lazy scratch for batched-logits eval */
+    uint64_t spec_stats[3]; /* lookup speculation counters (engine.c) */
 } bood_session_t;
 
 bood_session_t *bood_session_new(bood_model_t *m, uint32_t n_ctx,
@@ -256,6 +270,20 @@ uint32_t bood_sample(const float *logits, uint32_t vocab,
                      const bood_sample_params_t *p,
                      const int32_t *history, uint32_t hist_n,
                      uint64_t *rng_state);
+/* Greedy lookup (ngram) speculative generation: drafts are proposed
+   from earlier occurrences of the recent token suffix in the prompt +
+   generated history and verified with one batched eval per round.
+   With temp != 0 this falls back to plain one-token decoding (draft
+   verification here is greedy-only). Generated ids go to out_tokens
+   (capacity max_new); stats (may be NULL) receives
+   [rounds, drafted_tokens, accepted_tokens]. *prefill_s/*decode_s
+   (may be NULL) split prompt eval vs generation time. Returns the
+   generated count or -1 on error. */
+int bood_generate_spec(bood_session_t *s, const int32_t *prompt,
+                       uint32_t n_prompt, int max_new,
+                       const bood_sample_params_t *sp, uint64_t *rng,
+                       int draft_max, int32_t *out_tokens,
+                       uint64_t *stats, double *prefill_s, double *decode_s);
 
 /* ---- FFI-friendly API (blood_api.c) ------------------------------------- */
 /* Deliberately boring C ABI for Blood (and any other FFI) front-ends:
