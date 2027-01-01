@@ -1,0 +1,61 @@
+// Bood Vulkan backend — compute shader SKETCH (untested: no Vulkan
+// SDK/GPU in the development sandbox). Mirrors the CPU Q8_0 contract in
+// ../src/quant.c: weights are 34-byte blocks (fp16 scale + 32 int8),
+// activations arrive pre-quantized to int8 blocks of 32 with fp32
+// scales (an earlier dispatch in the same command buffer).
+//
+// One invocation per output row, looping over blocks. This is the
+// simplest correct shape; production kernels (llama.cpp-style) use a
+// workgroup per row/sub-row with subgroup reductions — see README.md.
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Weights { uint8_t w[]; };
+layout(set = 0, binding = 1) readonly buffer Qx { int8_t qx[]; };
+layout(set = 0, binding = 2) readonly buffer Scales { float scales[]; };
+layout(set = 0, binding = 3) writeonly buffer Y { float y[]; };
+
+layout(push_constant) uniform Params {
+    uint nrow;
+    uint ncol;      // must be a multiple of 32
+    uint row_bytes; // 34 * (ncol / 32) for Q8_0
+} p;
+
+float fp16_to_f32(uint16_t h) {
+    uint sign = (h >> 15u) & 1u;
+    uint exp = (h >> 10u) & 0x1fu;
+    uint frac = h & 0x3ffu;
+    float v;
+    if (exp == 0u) {
+        v = float(frac) * 5.960464477539063e-8; /* 2^-24 subnormals */
+    } else if (exp == 31u) {
+        v = frac != 0u ? (0.0 / 0.0) : (1.0 / 0.0);
+    } else {
+        v = float(1024u + frac);
+        int e = int(exp) - 25;
+        // ldexp via bit scaling: multiply/divide by powers of two
+        while (e > 0) { v *= 2.0; e--; }
+        while (e < 0) { v *= 0.5; e++; }
+    }
+    return sign != 0u ? -v : v;
+}
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= p.nrow) return;
+    uint nb = p.ncol / 32u;
+    uint base = row * p.row_bytes;
+    float acc = 0.0;
+    for (uint b = 0u; b < nb; b++) {
+        uint blk = base + b * 34u;
+        uint16_t h = uint16_t(w[blk]) | (uint16_t(w[blk + 1u]) << 8);
+        float dw = fp16_to_f32(h);
+        int32_t d = 0;
+        for (uint i = 0u; i < 32u; i++) {
+            d += int32_t(w[blk + 2u + i]) * int32_t(qx[b * 32u + i]);
+        }
+        acc += dw * scales[b] * float(d);
+    }
+    y[row] = acc;
+}

@@ -1,0 +1,13 @@
+# built artifacts
+/bood
+/bood-portable
+/libbood.so
+*.o
+
+# python caches
+__pycache__/
+*.pyc
+
+# model weights (large; download instructions in README.md)
+*.gguf
+/models/

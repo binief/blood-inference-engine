@@ -1,0 +1,315 @@
+/* Transformer forward pass (llama/qwen2/qwen3 GGUF architecture family).
+ *
+ * One token at a time (decode) with a preallocated KV cache and zero
+ * allocation in the hot loop. Prefill runs the same code token by token;
+ * a batched matmat prefill is the first optimization on the roadmap
+ * (see README) because it reuses each streamed weight block for all
+ * prompt tokens at once.
+ */
+#include "bood.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(_OPENMP)
+#include <omp.h>
+#endif
+
+static void rmsnorm(const float *x, const float *w, float *out, uint32_t n, float eps) {
+    float ss = 0.0f;
+    for (uint32_t i = 0; i < n; i++) ss += x[i] * x[i];
+    float scale = 1.0f / sqrtf(ss / (float)n + eps);
+    for (uint32_t i = 0; i < n; i++) out[i] = x[i] * scale * w[i];
+}
+
+/* RMSNorm over one head-dim slice (Qwen3 q/k norms) */
+static void rmsnorm_head(const float *x, const float *w, float *out, uint32_t n, float eps) {
+    rmsnorm(x, w, out, n, eps);
+}
+
+static void add_bias(float *x, const bood_tensor_t *bias, uint32_t n) {
+    if (!bias) return;
+    /* biases are stored F32 in every GGUF we target */
+    const float *b = (const float *)bias->data;
+    for (uint32_t i = 0; i < n; i++) x[i] += b[i];
+}
+
+static void rope_apply(float *v, uint32_t pos, uint32_t rope_dim,
+                       float freq_base, int mode) {
+    uint32_t half = rope_dim / 2;
+    for (uint32_t i = 0; i < half; i++) {
+        float theta = (float)pos * powf(freq_base, -(float)(2 * i) / (float)rope_dim);
+        float c = cosf(theta), s = sinf(theta);
+        uint32_t i0, i1;
+        if (mode == BOOD_ROPE_NEOX) { i0 = i; i1 = i + half; }
+        else                        { i0 = 2 * i; i1 = 2 * i + 1; }
+        float a = v[i0], b = v[i1];
+        v[i0] = a * c - b * s;
+        v[i1] = a * s + b * c;
+    }
+}
+
+bood_session_t *bood_session_new(bood_model_t *m, uint32_t n_ctx,
+                                 int n_threads, int rope_mode,
+                                 char *errbuf, size_t errcap) {
+    if (n_ctx > m->n_ctx) n_ctx = m->n_ctx;
+    if (n_ctx == 0) n_ctx = m->n_ctx;
+#if defined(_OPENMP)
+    if (n_threads > 0) omp_set_num_threads(n_threads);
+#endif
+    bood_session_t *s = (bood_session_t *)calloc(1, sizeof(*s));
+    if (!s) { snprintf(errbuf, errcap, "out of memory"); return NULL; }
+    /* GGUF weight-permutation conventions differ by architecture:
+       llama-arch conversions permute Q/K rows so interleaved RoPE is
+       correct; qwen2/qwen3 conversions keep HF order, so rotate_half
+       (NEOX) pairing is correct. Verified empirically against
+       Qwen2.5-0.5B (interleaved => gibberish, neox => coherent). */
+    if (rope_mode == BOOD_ROPE_AUTO)
+        rope_mode = !strcmp(m->arch, "llama") ? BOOD_ROPE_INTERLEAVED : BOOD_ROPE_NEOX;
+    s->model = m; s->n_ctx = n_ctx; s->n_threads = n_threads; s->rope_mode = rope_mode;
+
+    uint32_t kv_dim = m->n_head_kv * m->head_dim;
+    size_t kv_size = (size_t)m->n_layer * n_ctx * kv_dim;
+    s->kv_k = (float *)calloc(kv_size, sizeof(float));
+    s->kv_v = (float *)calloc(kv_size, sizeof(float));
+    s->x = (float *)malloc(m->n_embd * sizeof(float));
+    s->x_norm = (float *)malloc(m->n_embd * sizeof(float));
+    s->q = (float *)malloc(m->n_embd * sizeof(float));
+    s->k = (float *)malloc(kv_dim * sizeof(float));
+    s->v = (float *)malloc(kv_dim * sizeof(float));
+    s->attn = (float *)malloc(m->n_embd * sizeof(float));
+    s->attn_scores = (float *)malloc(n_ctx * sizeof(float));
+    s->ff_gate = (float *)malloc(m->n_ff * sizeof(float));
+    s->ff_up = (float *)malloc(m->n_ff * sizeof(float));
+    s->ff_mid = (float *)malloc(m->n_ff * sizeof(float));
+    s->logits = (float *)malloc(m->vocab_size * sizeof(float));
+    if (!s->kv_k || !s->kv_v || !s->x || !s->x_norm || !s->q || !s->k || !s->v ||
+        !s->attn || !s->attn_scores || !s->ff_gate || !s->ff_up || !s->ff_mid || !s->logits) {
+        snprintf(errbuf, errcap, "out of memory allocating session (ctx=%u)", n_ctx);
+        bood_session_free(s);
+        return NULL;
+    }
+    return s;
+}
+
+void bood_session_free(bood_session_t *s) {
+    if (!s) return;
+    free(s->kv_k); free(s->kv_v);
+    free(s->x); free(s->x_norm); free(s->q); free(s->k); free(s->v);
+    free(s->attn); free(s->attn_scores);
+    free(s->ff_gate); free(s->ff_up); free(s->ff_mid); free(s->logits);
+    free(s->qx); free(s->qx_scale);
+    free(s);
+}
+
+int bood_eval_token(bood_session_t *s, int32_t token, uint32_t pos,
+                    const float **logits_out) {
+    bood_model_t *m = s->model;
+    if (pos >= s->n_ctx) return -1;
+    if (token < 0 || (uint32_t)token >= m->vocab_size) return -1;
+
+    uint32_t n_embd = m->n_embd;
+    uint32_t kv_dim = m->n_head_kv * m->head_dim;
+    uint32_t head_dim = m->head_dim;
+    uint32_t group = m->n_head / m->n_head_kv; /* queries per KV head */
+
+    bood_dequant_row(m->tok_embd, (uint64_t)token, s->x, n_embd);
+
+    for (uint32_t il = 0; il < m->n_layer; il++) {
+        const bood_layer_t *L = &m->layers[il];
+
+        /* ---- attention ---- */
+        rmsnorm(s->x, (const float *)L->attn_norm->data, s->x_norm, n_embd, m->rms_eps);
+        bood_matvec(L->attn_q, s->x_norm, s->q);
+        bood_matvec(L->attn_k, s->x_norm, s->k);
+        bood_matvec(L->attn_v, s->x_norm, s->v);
+        add_bias(s->q, L->q_bias, n_embd);
+        add_bias(s->k, L->k_bias, kv_dim);
+        add_bias(s->v, L->v_bias, kv_dim);
+
+        if (L->attn_q_norm) {
+            const float *w = (const float *)L->attn_q_norm->data;
+            for (uint32_t h = 0; h < m->n_head; h++)
+                rmsnorm_head(s->q + h * head_dim, w, s->q + h * head_dim, head_dim, m->rms_eps);
+        }
+        if (L->attn_k_norm) {
+            const float *w = (const float *)L->attn_k_norm->data;
+            for (uint32_t h = 0; h < m->n_head_kv; h++)
+                rmsnorm_head(s->k + h * head_dim, w, s->k + h * head_dim, head_dim, m->rms_eps);
+        }
+
+        for (uint32_t h = 0; h < m->n_head; h++)
+            rope_apply(s->q + h * head_dim, pos, m->rope_dim, m->rope_freq_base, s->rope_mode);
+        for (uint32_t h = 0; h < m->n_head_kv; h++)
+            rope_apply(s->k + h * head_dim, pos, m->rope_dim, m->rope_freq_base, s->rope_mode);
+
+        float *K = s->kv_k + ((size_t)il * s->n_ctx) * kv_dim;
+        float *V = s->kv_v + ((size_t)il * s->n_ctx) * kv_dim;
+        memcpy(K + (size_t)pos * kv_dim, s->k, kv_dim * sizeof(float));
+        memcpy(V + (size_t)pos * kv_dim, s->v, kv_dim * sizeof(float));
+
+        memset(s->attn, 0, n_embd * sizeof(float));
+        float scale = 1.0f / sqrtf((float)head_dim);
+        for (uint32_t h = 0; h < m->n_head; h++) {
+            uint32_t kvh = h / group;
+            const float *qh = s->q + h * head_dim;
+            float *scores = s->attn_scores;
+            float mx = -INFINITY;
+            for (uint32_t t = 0; t <= pos; t++) {
+                const float *kt = K + (size_t)t * kv_dim + kvh * head_dim;
+                float d = 0.0f;
+                for (uint32_t d_i = 0; d_i < head_dim; d_i++) d += qh[d_i] * kt[d_i];
+                d *= scale;
+                scores[t] = d;
+                if (d > mx) mx = d;
+            }
+            float sum = 0.0f;
+            for (uint32_t t = 0; t <= pos; t++) {
+                scores[t] = expf(scores[t] - mx);
+                sum += scores[t];
+            }
+            float inv = 1.0f / sum;
+            float *oh = s->attn + h * head_dim;
+            for (uint32_t t = 0; t <= pos; t++) {
+                float p = scores[t] * inv;
+                if (p == 0.0f) continue;
+                const float *vt = V + (size_t)t * kv_dim + kvh * head_dim;
+                for (uint32_t d_i = 0; d_i < head_dim; d_i++) oh[d_i] += p * vt[d_i];
+            }
+        }
+
+        /* attention output projection + residual (into a temp via ff_mid? no:
+           use q buffer? q is dead now — reuse it as the projected vector) */
+        bood_matvec(L->attn_out, s->attn, s->q);
+        for (uint32_t i = 0; i < n_embd; i++) s->x[i] += s->q[i];
+
+        /* ---- feed-forward (SwiGLU) ---- */
+        rmsnorm(s->x, (const float *)L->ffn_norm->data, s->x_norm, n_embd, m->rms_eps);
+        bood_matvec(L->ffn_gate, s->x_norm, s->ff_gate);
+        bood_matvec(L->ffn_up, s->x_norm, s->ff_up);
+        for (uint32_t i = 0; i < m->n_ff; i++) {
+            float g = s->ff_gate[i];
+            float silu = g / (1.0f + expf(-g));
+            s->ff_mid[i] = silu * s->ff_up[i];
+        }
+        bood_matvec(L->ffn_down, s->ff_mid, s->q); /* reuse dead q buffer */
+        for (uint32_t i = 0; i < n_embd; i++) s->x[i] += s->q[i];
+    }
+
+    rmsnorm(s->x, (const float *)m->output_norm->data, s->x_norm, n_embd, m->rms_eps);
+    const bood_tensor_t *out_w = m->output ? m->output : m->tok_embd;
+    bood_matvec(out_w, s->x_norm, s->logits);
+    *logits_out = s->logits;
+    return 0;
+}
+
+/* ---- sampler ------------------------------------------------------------ */
+static uint64_t rng_next(uint64_t *st) {
+    /* splitmix64 */
+    uint64_t z = (*st += 0x9e3779b97f4a7c15ULL);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
+static float rng_float(uint64_t *st) { /* [0,1) */
+    return (float)(rng_next(st) >> 40) * (1.0f / 16777216.0f);
+}
+
+typedef struct { float prob; int32_t id; } cand_t;
+static int cand_cmp(const void *a, const void *b) {
+    float pa = ((const cand_t *)a)->prob, pb = ((const cand_t *)b)->prob;
+    return (pa < pb) - (pa > pb);
+}
+
+uint32_t bood_sample(const float *logits_in, uint32_t vocab,
+                     const bood_sample_params_t *p,
+                     const int32_t *history, uint32_t hist_n,
+                     uint64_t *rng_state) {
+    /* copy logits (repeat penalty must not mutate the caller's buffer,
+       and temperature scaling is local) — caller passes session logits;
+       we copy into a static-ish heap buffer grown on demand. */
+    static __thread float *buf = NULL;
+    static __thread uint32_t cap = 0;
+    if (vocab > cap) {
+        free(buf);
+        buf = (float *)malloc(vocab * sizeof(float));
+        cap = vocab;
+    }
+    memcpy(buf, logits_in, vocab * sizeof(float));
+
+    if (p->repeat_penalty != 1.0f && history && hist_n > 0) {
+        uint32_t start = hist_n > (uint32_t)p->repeat_last_n && p->repeat_last_n > 0
+                             ? hist_n - (uint32_t)p->repeat_last_n : 0;
+        for (uint32_t i = start; i < hist_n; i++) {
+            int32_t id = history[i];
+            if (id < 0 || (uint32_t)id >= vocab) continue;
+            if (buf[id] > 0) buf[id] /= p->repeat_penalty;
+            else buf[id] *= p->repeat_penalty;
+        }
+    }
+
+    if (p->temp == 0.0f) { /* greedy */
+        uint32_t best = 0;
+        for (uint32_t i = 1; i < vocab; i++) if (buf[i] > buf[best]) best = i;
+        return best;
+    }
+
+    float inv_temp = 1.0f / p->temp;
+    float mx = -INFINITY;
+    for (uint32_t i = 0; i < vocab; i++) { buf[i] *= inv_temp; if (buf[i] > mx) mx = buf[i]; }
+
+    /* Keep only the top_k candidates (bounded insertion into a small
+       array) — sorting 152k logits per token would rival decode time.
+       top_p is then applied within that candidate set. */
+    int32_t k = p->top_k > 0 ? p->top_k : (int32_t)vocab;
+    if (k > 2048) k = 2048; /* safety cap for the candidate buffer */
+    cand_t *cands = (cand_t *)malloc((size_t)k * sizeof(cand_t));
+    uint32_t nc = 0;
+    float threshold = -INFINITY; /* current k-th best prob (exp space) */
+    for (uint32_t i = 0; i < vocab; i++) {
+        float prob = expf(buf[i] - mx);
+        if (nc < (uint32_t)k) {
+            cands[nc++] = (cand_t){ prob, (int32_t)i };
+            if (nc == (uint32_t)k) {
+                float mn = INFINITY;
+                for (int32_t j = 0; j < k; j++) if (cands[j].prob < mn) mn = cands[j].prob;
+                threshold = mn;
+            }
+        } else if (prob > threshold) {
+            /* replace current minimum */
+            int32_t mi = 0;
+            for (int32_t j = 1; j < k; j++) if (cands[j].prob < cands[mi].prob) mi = j;
+            cands[mi] = (cand_t){ prob, (int32_t)i };
+            float mn = INFINITY;
+            for (int32_t j = 0; j < k; j++) if (cands[j].prob < mn) mn = cands[j].prob;
+            threshold = mn;
+        }
+    }
+    qsort(cands, nc, sizeof(cand_t), cand_cmp);
+
+    uint32_t keep = nc;
+    if (p->top_p < 1.0f) {
+        float total = 0.0f, cum = 0.0f;
+        for (uint32_t i = 0; i < nc; i++) total += cands[i].prob;
+        keep = nc;
+        for (uint32_t i = 0; i < nc; i++) {
+            cum += cands[i].prob / total;
+            if (cum >= p->top_p) { keep = i + 1; break; }
+        }
+        if (keep == 0) keep = 1;
+    }
+    float total = 0.0f;
+    for (uint32_t i = 0; i < keep; i++) total += cands[i].prob;
+    float r = rng_float(rng_state) * total;
+    uint32_t pick = keep - 1;
+    float cum = 0.0f;
+    for (uint32_t i = 0; i < keep; i++) {
+        cum += cands[i].prob;
+        if (r <= cum) { pick = i; break; }
+    }
+    uint32_t result = (uint32_t)cands[pick].id;
+    free(cands);
+    return result;
+}

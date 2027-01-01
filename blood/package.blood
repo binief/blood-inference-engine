@@ -1,0 +1,17 @@
+// Bood — Blood front-end package manifest (SKELETON, see README.md).
+//
+// Syntax follows docs/guide/ffi.md in github.com/anomalyco/blood:
+//   Ffi { symbols: [...], common: Link { libs: [...], lib_dirs: [...] } }
+// Adjust paths/names to the layout `blood new` generates for you, and
+// to your installed Blood version (pre-1.0, APIs move fast).
+Package {
+    name: "bood"
+    entry: "bood.main"
+    ffi: Ffi {
+        symbols: ["bood_open", "bood_generate", "bood_model_info", "bood_close"]
+        common: Link {
+            lib_dirs: ["../bood-engine"]
+            libs: ["bood"]
+        }
+    }
+}

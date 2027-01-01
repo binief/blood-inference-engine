@@ -1,0 +1,36 @@
+// Bood — Blood front-end (SKELETON — not yet compiled; see README.md).
+//
+// The stable contract is the C ABI in ../src/bood.h ("FFI-friendly API"):
+//   uint64_t bood_open(const char* path, int ctx, int n_threads)
+//   int bood_generate(uint64_t h, const char* prompt, int max_tokens,
+//                     float temp, char* out, int out_cap)
+//   int bood_model_info(uint64_t h, char* out, int out_cap)
+//   void bood_close(uint64_t h)
+//
+// This file follows the extern-service + provide pattern from Blood's
+// docs/guide/ffi.md. String/slice construction details (how to turn a
+// Blood string into the [u8] slice FFI expects, how void returns are
+// spelled) must be adapted to your installed Blood version — that is
+// the main TODO before `blood run` will work. Everything else (model
+// loading, kernels, sampling) is already done in C behind this ABI.
+
+namespace bood
+
+extern service Bood {
+    fn open(path: [u8], ctx: i32, threads: i32) -> u64 = "bood_open"
+    fn generate(h: u64, prompt: [u8], max_tokens: i32, temp: f32, out: mut [u8]) -> i32 = "bood_generate"
+    fn info(h: u64, out: mut [u8]) -> i32 = "bood_model_info"
+    fn close(h: u64) -> u64 = "bood_close" // TODO: void-return spelling per ffi.md
+}
+
+pub fn main() -> u8 needs { Bood } {
+    // TODO: build byte slices for the model path / prompt per ffi.md.
+    // let h = Bood.open(model_path_bytes, 4096, 0)
+    // if h == 0 { return 1 }
+    // let mut buf = [0u8; 65536]  // TODO: exact array/buffer syntax
+    // let n = Bood.generate(h, prompt_bytes, 128, 0.7, mut buf)
+    // std.sys.Fs.write_stdout(buf[0..n])  // TODO: exact stdout service call
+    // Bood.close(h)
+    // return 0
+    return 0
+}

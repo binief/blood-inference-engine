@@ -1,0 +1,213 @@
+/* Bood — a fast, dependency-free LLM inference engine.
+ *
+ * Design (see ../README.md):
+ *  - Kernels in C (quantized matvec: Q4_0/Q5_0/Q8_0/F16/F32, AVX2 + scalar,
+ *    multithreaded). This is where inference speed actually lives.
+ *  - A small, stable C ABI (this header) so higher-level front-ends —
+ *    including the Blood wrapper in ../blood/ — can drive the engine via
+ *    FFI without knowing anything about tensor layouts.
+ *  - CPU backend today; the matvec dispatch in quant.c is the single
+ *    place where CUDA/Vulkan backends will plug in (see ../gpu/).
+ */
+#ifndef BOOD_H
+#define BOOD_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/* ---- ggml quantized types (subset we support) ----------------------- */
+enum {
+    BOOD_GGML_F32  = 0,
+    BOOD_GGML_F16  = 1,
+    BOOD_GGML_Q4_0 = 2,
+    BOOD_GGML_Q4_1 = 3,
+    BOOD_GGML_Q5_0 = 6,
+    BOOD_GGML_Q5_1 = 7,
+    BOOD_GGML_Q8_0 = 8,
+    /* Q2_K..Q6_K (10..14) are recognised so we can give a precise
+       "download a Q4_0/Q8_0 build" error instead of garbage. */
+    BOOD_GGML_Q4_K = 12,
+    BOOD_GGML_Q6_K = 14,
+};
+
+/* ---- strings pointing into the mmap'ed file (not NUL-terminated) ---- */
+typedef struct {
+    const char *ptr;
+    uint32_t    len;
+} bood_str_t;
+
+/* ---- GGUF metadata KV ------------------------------------------------ */
+typedef struct {
+    char     key[128];
+    uint32_t type; /* GGUF metadata type */
+    uint64_t u64;
+    int64_t  i64;
+    double   f64;
+    bood_str_t str; /* STRING */
+    struct {
+        uint32_t    elem_type;
+        uint64_t    count;
+        const void *data;       /* numeric arrays: borrowed from mmap */
+        bood_str_t *strs;       /* string arrays: owned copy of views */
+    } arr;
+} bood_kv_t;
+
+/* ---- GGUF tensor ----------------------------------------------------- */
+typedef struct {
+    char     name[128];
+    uint32_t n_dims;
+    uint64_t dims[4];  /* gguf ne[]: dims[0] = contiguous / input dim */
+    uint32_t type;     /* ggml type */
+    uint64_t offset;   /* from start of tensor data section */
+    const void *data;  /* mmap pointer */
+} bood_tensor_t;
+
+/* ---- per-layer resolved tensors -------------------------------------- */
+typedef struct {
+    const bood_tensor_t *attn_norm, *attn_q, *attn_k, *attn_v, *attn_out;
+    const bood_tensor_t *attn_q_norm, *attn_k_norm;          /* Qwen3: may be NULL */
+    const bood_tensor_t *ffn_norm, *ffn_gate, *ffn_up, *ffn_down;
+    const bood_tensor_t *q_bias, *k_bias, *v_bias;           /* Qwen2: may be NULL */
+} bood_layer_t;
+
+/* ---- model ------------------------------------------------------------ */
+typedef struct bood_model {
+    int   fd;
+    void *map;
+    size_t map_size;
+
+    char arch[32];
+    uint32_t n_layer, n_embd, n_ff, n_head, n_head_kv, n_ctx;
+    uint32_t head_dim;   /* n_embd / n_head */
+    uint32_t rope_dim;   /* <= head_dim, usually == head_dim */
+    uint32_t vocab_size;
+    float rope_freq_base;
+    float rms_eps;
+
+    bood_tensor_t *tensors;
+    uint32_t       n_tensors;
+    bood_kv_t     *kvs;
+    uint32_t       n_kvs;
+    uint64_t       alignment;
+
+    bood_layer_t *layers; /* resolved, [n_layer] */
+    const bood_tensor_t *tok_embd;
+    const bood_tensor_t *output;        /* NULL => tied to tok_embd */
+    const bood_tensor_t *output_norm;
+
+    /* tokenizer (filled from GGUF metadata) */
+    uint32_t    tok_n;
+    bood_str_t *tok_strs;      /* [tok_n] token strings (borrowed views) */
+    int32_t    *tok_types;     /* [tok_n] 1=normal 2=unk 3=control 6=byte... */
+    bood_str_t *merges;        /* [n_merges] "A B" strings */
+    uint32_t    n_merges;
+    int32_t bos_id, eos_id, pad_id;
+    char tok_model[16];        /* "gpt2" */
+    char tok_pre[32];          /* "qwen2", "llama-bpe", ... */
+
+    void *tokenizer_state;     /* opaque hash tables, built lazily */
+} bood_model_t;
+
+/* Load a GGUF file (mmap). Returns 0 on success. */
+int  bood_model_load(const char *path, bood_model_t **out,
+                     char *errbuf, size_t errcap);
+void bood_model_free(bood_model_t *m);
+
+const bood_tensor_t *
+bood_find_tensor(const bood_model_t *m, const char *name);
+
+/* Metadata getters: return 1 if found. */
+int bood_kv_u64(const bood_model_t *m, const char *key, uint64_t *out);
+int bood_kv_f64(const bood_model_t *m, const char *key, double *out);
+int bood_kv_str(const bood_model_t *m, const char *key,
+                const char **out, uint32_t *len);
+
+/* ---- quantized kernels (quant.c) -------------------------------------- */
+/* y[nrow] = W * x[ncol];  W dims[0]=ncol (contiguous), dims[1]=nrow. */
+void bood_matvec(const bood_tensor_t *w, const float *x, float *y);
+/* Dequantize one row (used for embeddings). */
+void bood_dequant_row(const bood_tensor_t *w, uint64_t row,
+                      float *out, uint64_t ncol);
+float bood_fp16_to_f32(uint16_t h);
+int   bood_ggml_block_size(uint32_t type);
+int   bood_ggml_type_size(uint32_t type);
+bool  bood_ggml_supported(uint32_t type);
+
+/* ---- tokenizer (tokenizer.c) ------------------------------------------ */
+/* Encode UTF-8 text to token ids. Caller frees *out. */
+int bood_tokenize(bood_model_t *m, const char *text, bool add_bos,
+                  int32_t **out, uint32_t *out_n);
+/* Decode token ids to bytes (malloc'ed, NUL-terminated for convenience;
+   *out_len gives the true byte length). Caller frees. */
+int bood_detokenize(bood_model_t *m, const int32_t *toks, uint32_t n,
+                    bool skip_special, char **out, uint32_t *out_len);
+void bood_tokenizer_dispose(void *state); /* tokenizer.c; called by model_free */
+/* Decode a single token id to bytes appended to a growable buffer API. */
+int bood_token_bytes(bood_model_t *m, int32_t id, bool skip_special,
+                     char **out, uint32_t *out_len, uint32_t *out_cap);
+
+/* ---- session / forward pass (engine.c) -------------------------------- */
+enum { BOOD_ROPE_AUTO = -1,       /* resolve by arch (see engine.c)   */
+       BOOD_ROPE_INTERLEAVED = 0, /* llama GGUF (weights are permuted) */
+       BOOD_ROPE_NEOX        = 1  /* qwen2/qwen3 GGUF (rotate_half)    */ };
+
+typedef struct bood_session {
+    bood_model_t *model;
+    uint32_t n_ctx;            /* KV capacity for this session */
+    int      n_threads;
+    int      rope_mode;
+
+    float *kv_k; /* [n_layer][n_ctx][n_kv_dim] */
+    float *kv_v;
+    /* scratch (no allocation in the decode loop) */
+    float *x, *x_norm, *q, *k, *v, *attn, *attn_scores;
+    float *ff_gate, *ff_up, *ff_mid, *logits;
+    uint8_t *qx;      /* quantized activation scratch */
+    float   *qx_scale;
+    uint32_t qx_cap;  /* capacity in blocks of 32 */
+} bood_session_t;
+
+bood_session_t *bood_session_new(bood_model_t *m, uint32_t n_ctx,
+                                 int n_threads, int rope_mode,
+                                 char *errbuf, size_t errcap);
+void bood_session_free(bood_session_t *s);
+/* Evaluate one token at position pos. On success *logits_out (session
+   scratch, valid until next eval) holds vocab_size logits. */
+int bood_eval_token(bood_session_t *s, int32_t token, uint32_t pos,
+                    const float **logits_out);
+
+/* ---- sampler ------------------------------------------------------------ */
+typedef struct {
+    float   temp;        /* 0 => greedy */
+    float   top_p;       /* 1.0 = off */
+    int32_t top_k;       /* 0 = off */
+    float   repeat_penalty; /* 1.0 = off */
+    int     repeat_last_n;
+} bood_sample_params_t;
+
+uint32_t bood_sample(const float *logits, uint32_t vocab,
+                     const bood_sample_params_t *p,
+                     const int32_t *history, uint32_t hist_n,
+                     uint64_t *rng_state);
+
+/* ---- FFI-friendly API (blood_api.c) ------------------------------------- */
+/* Deliberately boring C ABI for Blood (and any other FFI) front-ends:
+   opaque u64 handles, NUL-terminated strings, no structs by value.
+   See ../blood/. */
+uint64_t bood_open(const char *path, int ctx, int n_threads); /* 0 = error */
+int bood_generate(uint64_t handle, const char *prompt, int max_tokens,
+                  float temp, char *out, int out_cap); /* completion tokens or <0 */
+/* Writes a human-readable model summary; returns bytes written. */
+int bood_model_info(uint64_t handle, char *out, int out_cap);
+void bood_close(uint64_t handle);
+
+/* ---- HTTP server (server.c) --------------------------------------------- */
+/* OpenAI-compatible: GET /health, POST /v1/completions,
+   POST /v1/chat/completions (stream=false). Blocks forever. */
+int bood_server_run(bood_model_t *m, const char *host, int port,
+                    uint32_t n_ctx, int n_threads, int rope_mode,
+                    const bood_sample_params_t *gen_defaults,
+                    int32_t default_max_tokens);
+
+#endif /* BOOD_H */
