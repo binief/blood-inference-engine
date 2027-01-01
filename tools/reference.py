@@ -124,12 +124,16 @@ def main():
     with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as tf:
         dump = tf.name
     env = dict(os.environ, BOOD_DUMP_LOGITS=dump)
+    # NOTE: raw bytes (not text=True) — generated tokens can be arbitrary
+    # bytes with the tiny tokenizer, which is not valid UTF-8.
     r = subprocess.run(
         [args.bood, "run", "-m", args.model, "--prompt-tokens", args.tokens,
          "--rope", args.rope, "-n", "1", "--greedy"],
-        capture_output=True, text=True, env=env, timeout=120)
+        capture_output=True, env=env, timeout=120)
     if r.returncode != 0:
-        print("bood failed:", r.stdout[-2000:], r.stderr[-2000:])
+        print("bood failed:",
+              r.stdout[-2000:].decode("utf-8", "replace"),
+              r.stderr[-2000:].decode("utf-8", "replace"))
         sys.exit(1)
     got = np.fromfile(dump, dtype=np.float32).astype(np.float64)
     os.unlink(dump)

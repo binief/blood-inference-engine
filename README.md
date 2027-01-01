@@ -19,16 +19,26 @@ Qwen2.5-0.5B-Instruct **Q4_0** GGUF, greedy decode, 2 threads:
 
 | Engine | Decode | Prefill (prompt) | Notes |
 |---|---|---|---|
-| **Bood (native, AVX2)** | **23.1 tok/s** | ~23 tok/s | token-by-token prefill (roadmap: batched) |
+| **Bood (native, AVX2)** | **23.1 tok/s** | ~23 tok/s | token-by-token prefill (v1) |
 | Bood portable (scalar) | 8.7 tok/s | ~8 tok/s | same code, no `-march=native` |
 | Bood native, 1 thread | 13.4 tok/s | ~13 tok/s | |
 | llama.cpp (same box) | 34–36 tok/s | 263 tok/s (pp128) | AVX-512-VNNI + batched prefill |
 
-Bood decode is at **~65% of llama.cpp** in v1; prefill lags more
-because llama.cpp batches the prompt into matmats while Bood v1 runs
-the prompt token-by-token. Closing both gaps is the roadmap below —
-the honest claim for v1 is *correct, fast, and structured for speed*,
-not "beats llama.cpp".
+Bood decode is at **~65% of llama.cpp** in v1. Prefill has since been
+batched (roadmap item #1, done): on a synthetic Qwen2.5-0.5B-shaped
+Q4_0 model (24 layers, d=896, ff=4864, vocab 320) built with
+`tools/make_tiny_gguf.py`'s generator, a 256-token greedy prompt went
+from **~30 tok/s token-by-token to ~60 tok/s batched (~1.9×,
+interleaved A/B on this box)**, with decode unchanged within noise
+(~29 tok/s both ways — decode is memory-bandwidth bound, so the
+AVX-512-VNNI kernels added alongside buy little there). Batched
+prefill results are **bit-identical** to the old token-by-token path
+for Q4_0/Q8_0 (exact integer dots; only the last prompt token pays
+the output projection). The remaining prefill gap to llama.cpp's
+pp128 is compute-side: per-block horizontal reductions and scales
+dominate once weights are streamed once per chunk, so token-vectorized
+matmat kernels are the next step. The honest claim is *correct, fast,
+and structured for speed*, not "beats llama.cpp".
 
 **Profiling lesson (worth more than the speedup):** our first version
 ran at 6 tok/s. The bottleneck was not the matvec at all — it was
@@ -71,8 +81,13 @@ curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
   interleaved for llama GGUFs, NEOX/rotate-half for Qwen GGUFs —
   verified empirically; `--rope` overrides).
 - **Kernels**: integer matvec against once-quantized activations;
-  AVX2 intrinsics (incl. F16C scales) + scalar fallback; OpenMP
-  row-parallel; no allocation in the decode loop; preallocated KV cache.
+  AVX2 intrinsics (incl. F16C scales), AVX-512-VNNI (`vpdpbusd`) dots
+  for Q8_0/Q4_0 where available (exact integer correction via per-block
+  activation sums), scalar fallback; OpenMP row-parallel; no allocation
+  in the decode loop; preallocated KV cache. **Batched prefill**
+  (`bood_eval_prompt`): matmats over 32-token chunks stream each weight
+  block once per chunk for Q4_0/Q8_0, with precomputed RoPE
+  frequencies and per-position cos/sin tables shared across layers.
 - **Tokenizer**: GGUF GPT-2 BPE (hash-table merge ranks), special-token
   recognition, byte-level decode; `tokens` subcommand for debugging.
 - **Sampler**: greedy / temperature / top-k / top-p / repeat-penalty
@@ -86,8 +101,10 @@ curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 
 - **No K-quants yet** (Q4_K/Q6_K…): the loader fails with a clear
   message. Use a Q4_0/Q8_0/F16 GGUF build of your model meanwhile.
-- **Prefill is token-by-token** (same speed as decode). Batched matmat
-  prefill is roadmap item #1.
+- **Prefill is batched for Q4_0/Q8_0** (32-token matmat chunks,
+  ~1.9× measured); F32/F16/Q4_1/Q5_* fall back to per-token matvecs
+  inside `bood_matmat`. Still well short of llama.cpp's pp128 —
+  token-vectorized matmat kernels are future work.
 - **Server is single-flight**: one generation at a time (no continuous
   batching), `stream:true` gets a complete JSON body, chat history is
   flattened to system + last user message.
@@ -100,6 +117,9 @@ curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
   FFI guide needed; the C ABI it calls is done and tested).
 
 ## Correctness tests
+
+`make test` (needs Python + NumPy) runs the whole suite below plus a
+generation smoke run:
 
 Independent NumPy reference (`tools/reference.py`) vs the C engine on
 tiny synthetic GGUFs (`tools/make_tiny_gguf.py`), final-position logits:
@@ -115,20 +135,28 @@ python3 tools/reference.py /tmp/tiny-q4_0.gguf --bood ./bood --tol 0.05
 
 Measured: F32 max|diff| **7.5e-07** (cosine 1.0); Q8_0/Q4_0 cosine
 0.99985 (residual = int8 activation quantization, by design).
+The batched-prefill path is covered by the same tests at prompt
+lengths 1/31/32/33/64/100 (chunk boundaries), both RoPE modes, the
+portable (scalar) and AVX2-only builds, and ASan/UBSan runs; on the
+synthetic 0.5B-shaped Q4_0 model its 256-token prompt logits and 32
+greedy generated tokens are bit-identical to the previous
+token-by-token engine.
 Real-model smoke test: Qwen2.5-0.5B Q4_0 greedy/chat/sampled outputs
 are coherent (see TL;DR commands).
 
 ## Roadmap (in impact order)
 
-1. **Batched prefill matmat** — reuse streamed weights for all prompt
-   tokens: expected prefill ≈ decode-speed × 5–10 (llama.cpp pp128
-   does 263 tok/s this way).
-2. **AVX-512-VNNI dot products** (`vpdpbusd`) for Q8_0/Q4_0 — this CPU
-   has it; llama.cpp's decode lead is largely this + fusion.
+1. ~~**Batched prefill matmat**~~ — **done**: 32-token chunks,
+   Q4_0/Q8_0 block reuse, ~1.9× measured prefill (see TL;DR).
+   Token-vectorized matmat kernels remain to close on llama.cpp pp128.
+2. ~~**AVX-512-VNNI dot products**~~ — **done** (`vpdpbusd` for
+   Q8_0/Q4_0, exact-integer correction; decode gain small on this
+   bandwidth-bound box, prefill gain part of the 1.9×).
 3. **Q4_K/Q6_K kernels** (ggml K-quant layouts) — unlocks the most
-   commonly published GGUF builds.
-4. **Fused ops**: RMSNorm+matvec epilogues, fused RoPE, flash-decoding
-   attention; persistent thread pool instead of per-matvec OpenMP forks.
+   commonly published GGUF builds. Next up.
+4. **Fused ops**: RMSNorm+matvec epilogues, flash-decoding attention;
+   persistent thread pool instead of per-matvec OpenMP forks.
+   (RoPE frequencies/cos-sin caching already done.)
 5. **GPU backends**: CUDA first (design + reference kernels in
    [`gpu/`](gpu/README.md)), then Vulkan; `--gpu-layers` hybrid split.
 6. **Blood front-end** completion (CLI/server in Blood over the C ABI),
@@ -149,7 +177,7 @@ src/main.c        CLI: run / bench / serve / tokens / info
 tools/            tiny-GGUF generator + NumPy reference checker
 blood/            Blood front-end skeleton + integration guide
 gpu/              CUDA/Vulkan backend design + reference kernels
-Makefile          make | make portable | make libbood.so
+Makefile          make | make portable | make libbood.so | make test
 ```
 
 Build deps: a C11 compiler and OpenMP runtime only (`gcc -fopenmp`);

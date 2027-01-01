@@ -59,10 +59,8 @@ int bood_generate(uint64_t handle, const char *prompt, int max_tokens,
     uint32_t hist_n = nptoks;
 
     const float *logits = NULL;
-    for (uint32_t i = 0; i < nptoks; i++) {
-        if (bood_eval_token(sess, ptoks[i], i, &logits) != 0) {
-            free(ptoks); free(history); return -4;
-        }
+    if (bood_eval_prompt(sess, ptoks, nptoks, 0, &logits) != 0) {
+        free(ptoks); free(history); return -4;
     }
     int done = 0;
     int written = 0;

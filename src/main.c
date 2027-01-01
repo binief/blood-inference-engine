@@ -75,6 +75,7 @@ static bool parse_opts(int argc, char **argv, int start, opts_t *o, const char *
     o->repeat_penalty = 1.0f; o->repeat_last_n = 64;
     o->chat = -1; o->rope_mode = BOOD_ROPE_AUTO;
     o->seed = 1234; o->host = "0.0.0.0"; o->port = 8080;
+    o->verbose = false; o->debug_logits = false; o->print_ids = false;
     for (int i = start + 1; i < argc; i++) {
         const char *a = argv[i];
         #define ARG_VAL() (i + 1 < argc ? argv[++i] : NULL)
@@ -187,12 +188,13 @@ static int generate(bood_session_t *sess, bood_model_t *m,
 
     const float *logits = NULL;
     double t0 = now_s();
-    for (uint32_t i = 0; i < n_prompt; i++) {
-        if (bood_eval_token(sess, prompt_toks[i], i, &logits) != 0) {
-            fprintf(stderr, "[bood] eval failed at pos %u (ctx=%u)\n", i, sess->n_ctx);
-            free(history);
-            return -1;
-        }
+    /* batched prefill (matmat over chunks of prompt tokens); falls back
+       to per-token matvecs inside bood_matmat for unsupported types */
+    if (n_prompt > 0 &&
+        bood_eval_prompt(sess, prompt_toks, n_prompt, 0, &logits) != 0) {
+        fprintf(stderr, "[bood] prompt eval failed (ctx=%u)\n", sess->n_ctx);
+        free(history);
+        return -1;
     }
     double t1 = now_s();
     *prefill_s = t1 - t0;

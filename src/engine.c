@@ -1,10 +1,13 @@
 /* Transformer forward pass (llama/qwen2/qwen3 GGUF architecture family).
  *
- * One token at a time (decode) with a preallocated KV cache and zero
- * allocation in the hot loop. Prefill runs the same code token by token;
- * a batched matmat prefill is the first optimization on the roadmap
- * (see README) because it reuses each streamed weight block for all
- * prompt tokens at once.
+ * Decode evaluates one token at a time; prefill (bood_eval_prompt)
+ * evaluates a whole prompt in chunks of BOOD_PREFILL_CHUNK tokens,
+ * running the transformer matmats as matmats over the chunk so each
+ * weight block is streamed once per chunk instead of once per token
+ * (see bood_matmat in quant.c). Attention remains causal per token.
+ * Both paths share a preallocated KV cache, precomputed RoPE
+ * frequencies, and per-position cos/sin tables reused across heads
+ * and layers. No allocation in either hot loop.
  */
 #include "bood.h"
 
@@ -36,18 +39,33 @@ static void add_bias(float *x, const bood_tensor_t *bias, uint32_t n) {
     for (uint32_t i = 0; i < n; i++) x[i] += b[i];
 }
 
-static void rope_apply(float *v, uint32_t pos, uint32_t rope_dim,
-                       float freq_base, int mode) {
+/* Fill cos_t/sin_t [rope_dim/2] for one position from the session's
+   precomputed inverse frequencies. Called once per position (decode:
+   once per token; prefill: once per chunk token) instead of once per
+   head per layer, and with a multiply instead of a powf per pair. */
+static void rope_cache_pos(bood_session_t *s, uint32_t pos,
+                           float *cos_t, float *sin_t) {
+    uint32_t half = s->model->rope_dim / 2;
+    if (!s->rope_inv_freq) return;
+    for (uint32_t i = 0; i < half; i++) {
+        float theta = (float)pos * s->rope_inv_freq[i];
+        cos_t[i] = cosf(theta);
+        sin_t[i] = sinf(theta);
+    }
+}
+
+static void rope_apply_cached(float *v, const float *cos_t,
+                              const float *sin_t, uint32_t rope_dim,
+                              int mode) {
     uint32_t half = rope_dim / 2;
     for (uint32_t i = 0; i < half; i++) {
-        float theta = (float)pos * powf(freq_base, -(float)(2 * i) / (float)rope_dim);
-        float c = cosf(theta), s = sinf(theta);
         uint32_t i0, i1;
         if (mode == BOOD_ROPE_NEOX) { i0 = i; i1 = i + half; }
         else                        { i0 = 2 * i; i1 = 2 * i + 1; }
         float a = v[i0], b = v[i1];
-        v[i0] = a * c - b * s;
-        v[i1] = a * s + b * c;
+        float c = cos_t[i], sn = sin_t[i];
+        v[i0] = a * c - b * sn;
+        v[i1] = a * sn + b * c;
     }
 }
 
@@ -85,8 +103,34 @@ bood_session_t *bood_session_new(bood_model_t *m, uint32_t n_ctx,
     s->ff_up = (float *)malloc(m->n_ff * sizeof(float));
     s->ff_mid = (float *)malloc(m->n_ff * sizeof(float));
     s->logits = (float *)malloc(m->vocab_size * sizeof(float));
+
+    /* batched-prefill scratch + RoPE tables */
+    s->batch_cap = BOOD_PREFILL_CHUNK;
+    uint32_t bc = s->batch_cap, half = m->rope_dim / 2;
+    s->bx = (float *)malloc((size_t)bc * m->n_embd * sizeof(float));
+    s->bx_norm = (float *)malloc((size_t)bc * m->n_embd * sizeof(float));
+    s->bq = (float *)malloc((size_t)bc * m->n_embd * sizeof(float));
+    s->bk = (float *)malloc((size_t)bc * kv_dim * sizeof(float));
+    s->bv = (float *)malloc((size_t)bc * kv_dim * sizeof(float));
+    s->battn = (float *)malloc((size_t)bc * m->n_embd * sizeof(float));
+    s->bff_gate = (float *)malloc((size_t)bc * m->n_ff * sizeof(float));
+    s->bff_up = (float *)malloc((size_t)bc * m->n_ff * sizeof(float));
+    s->bff_mid = (float *)malloc((size_t)bc * m->n_ff * sizeof(float));
+    if (half > 0) {
+        s->rope_inv_freq = (float *)malloc(half * sizeof(float));
+        s->rope_cos = (float *)malloc((size_t)bc * half * sizeof(float));
+        s->rope_sin = (float *)malloc((size_t)bc * half * sizeof(float));
+        if (s->rope_inv_freq)
+            for (uint32_t i = 0; i < half; i++)
+                s->rope_inv_freq[i] =
+                    powf(m->rope_freq_base, -(float)(2 * i) / (float)m->rope_dim);
+    }
+
     if (!s->kv_k || !s->kv_v || !s->x || !s->x_norm || !s->q || !s->k || !s->v ||
-        !s->attn || !s->attn_scores || !s->ff_gate || !s->ff_up || !s->ff_mid || !s->logits) {
+        !s->attn || !s->attn_scores || !s->ff_gate || !s->ff_up || !s->ff_mid ||
+        !s->logits || !s->bx || !s->bx_norm || !s->bq || !s->bk || !s->bv ||
+        !s->battn || !s->bff_gate || !s->bff_up || !s->bff_mid ||
+        (half > 0 && (!s->rope_inv_freq || !s->rope_cos || !s->rope_sin))) {
         snprintf(errbuf, errcap, "out of memory allocating session (ctx=%u)", n_ctx);
         bood_session_free(s);
         return NULL;
@@ -101,6 +145,9 @@ void bood_session_free(bood_session_t *s) {
     free(s->attn); free(s->attn_scores);
     free(s->ff_gate); free(s->ff_up); free(s->ff_mid); free(s->logits);
     free(s->qx); free(s->qx_scale);
+    free(s->bx); free(s->bx_norm); free(s->bq); free(s->bk); free(s->bv);
+    free(s->battn); free(s->bff_gate); free(s->bff_up); free(s->bff_mid);
+    free(s->rope_inv_freq); free(s->rope_cos); free(s->rope_sin);
     free(s);
 }
 
@@ -116,6 +163,10 @@ int bood_eval_token(bood_session_t *s, int32_t token, uint32_t pos,
     uint32_t group = m->n_head / m->n_head_kv; /* queries per KV head */
 
     bood_dequant_row(m->tok_embd, (uint64_t)token, s->x, n_embd);
+
+    /* one cos/sin pair per (position, freq), reused by all layers/heads */
+    if (s->rope_inv_freq)
+        rope_cache_pos(s, pos, s->rope_cos, s->rope_sin);
 
     for (uint32_t il = 0; il < m->n_layer; il++) {
         const bood_layer_t *L = &m->layers[il];
@@ -140,10 +191,14 @@ int bood_eval_token(bood_session_t *s, int32_t token, uint32_t pos,
                 rmsnorm_head(s->k + h * head_dim, w, s->k + h * head_dim, head_dim, m->rms_eps);
         }
 
-        for (uint32_t h = 0; h < m->n_head; h++)
-            rope_apply(s->q + h * head_dim, pos, m->rope_dim, m->rope_freq_base, s->rope_mode);
-        for (uint32_t h = 0; h < m->n_head_kv; h++)
-            rope_apply(s->k + h * head_dim, pos, m->rope_dim, m->rope_freq_base, s->rope_mode);
+        if (s->rope_inv_freq) {
+            for (uint32_t h = 0; h < m->n_head; h++)
+                rope_apply_cached(s->q + h * head_dim, s->rope_cos, s->rope_sin,
+                                  m->rope_dim, s->rope_mode);
+            for (uint32_t h = 0; h < m->n_head_kv; h++)
+                rope_apply_cached(s->k + h * head_dim, s->rope_cos, s->rope_sin,
+                                  m->rope_dim, s->rope_mode);
+        }
 
         float *K = s->kv_k + ((size_t)il * s->n_ctx) * kv_dim;
         float *V = s->kv_v + ((size_t)il * s->n_ctx) * kv_dim;
@@ -202,6 +257,164 @@ int bood_eval_token(bood_session_t *s, int32_t token, uint32_t pos,
     const bood_tensor_t *out_w = m->output ? m->output : m->tok_embd;
     bood_matvec(out_w, s->x_norm, s->logits);
     *logits_out = s->logits;
+    return 0;
+}
+
+/* Batched prefill: same math as bood_eval_token per token, but the
+   per-layer matmats run over a chunk of tokens at once (bood_matmat),
+   and the output projection is computed only for the last token of the
+   whole sequence (the only logits a caller can use). Attention is
+   still causal: token t attends to positions <= pos0+t. */
+int bood_eval_prompt(bood_session_t *s, const int32_t *tokens,
+                     uint32_t n_tokens, uint32_t pos0,
+                     const float **logits_out) {
+    if (!s || !tokens || n_tokens == 0 || !logits_out) return -1;
+    bood_model_t *m = s->model;
+    if ((uint64_t)pos0 + n_tokens > s->n_ctx) return -1;
+    for (uint32_t i = 0; i < n_tokens; i++)
+        if (tokens[i] < 0 || (uint32_t)tokens[i] >= m->vocab_size) return -1;
+
+    uint32_t n_embd = m->n_embd;
+    uint32_t kv_dim = m->n_head_kv * m->head_dim;
+    uint32_t head_dim = m->head_dim;
+    uint32_t group = m->n_head / m->n_head_kv;
+    uint32_t half = m->rope_dim / 2;
+    uint32_t done = 0;
+
+    while (done < n_tokens) {
+        uint32_t T = n_tokens - done < s->batch_cap ? n_tokens - done : s->batch_cap;
+        uint32_t base = pos0 + done;
+
+        if (s->rope_inv_freq)
+            for (uint32_t t = 0; t < T; t++)
+                rope_cache_pos(s, base + t,
+                               s->rope_cos + (size_t)t * half,
+                               s->rope_sin + (size_t)t * half);
+
+        for (uint32_t t = 0; t < T; t++)
+            bood_dequant_row(m->tok_embd, (uint64_t)tokens[done + t],
+                             s->bx + (size_t)t * n_embd, n_embd);
+
+        for (uint32_t il = 0; il < m->n_layer; il++) {
+            const bood_layer_t *L = &m->layers[il];
+            float *K = s->kv_k + ((size_t)il * s->n_ctx) * kv_dim;
+            float *V = s->kv_v + ((size_t)il * s->n_ctx) * kv_dim;
+
+            /* ---- attention ---- */
+            for (uint32_t t = 0; t < T; t++)
+                rmsnorm(s->bx + (size_t)t * n_embd,
+                        (const float *)L->attn_norm->data,
+                        s->bx_norm + (size_t)t * n_embd, n_embd, m->rms_eps);
+            bood_matmat(L->attn_q, s->bx_norm, s->bq, T);
+            bood_matmat(L->attn_k, s->bx_norm, s->bk, T);
+            bood_matmat(L->attn_v, s->bx_norm, s->bv, T);
+            for (uint32_t t = 0; t < T; t++) {
+                add_bias(s->bq + (size_t)t * n_embd, L->q_bias, n_embd);
+                add_bias(s->bk + (size_t)t * kv_dim, L->k_bias, kv_dim);
+                add_bias(s->bv + (size_t)t * kv_dim, L->v_bias, kv_dim);
+                if (L->attn_q_norm) {
+                    const float *w = (const float *)L->attn_q_norm->data;
+                    for (uint32_t h = 0; h < m->n_head; h++)
+                        rmsnorm_head(s->bq + (size_t)t * n_embd + h * head_dim, w,
+                                     s->bq + (size_t)t * n_embd + h * head_dim,
+                                     head_dim, m->rms_eps);
+                }
+                if (L->attn_k_norm) {
+                    const float *w = (const float *)L->attn_k_norm->data;
+                    for (uint32_t h = 0; h < m->n_head_kv; h++)
+                        rmsnorm_head(s->bk + (size_t)t * kv_dim + h * head_dim, w,
+                                     s->bk + (size_t)t * kv_dim + h * head_dim,
+                                     head_dim, m->rms_eps);
+                }
+                if (s->rope_inv_freq) {
+                    const float *ct = s->rope_cos + (size_t)t * half;
+                    const float *st = s->rope_sin + (size_t)t * half;
+                    for (uint32_t h = 0; h < m->n_head; h++)
+                        rope_apply_cached(s->bq + (size_t)t * n_embd + h * head_dim,
+                                          ct, st, m->rope_dim, s->rope_mode);
+                    for (uint32_t h = 0; h < m->n_head_kv; h++)
+                        rope_apply_cached(s->bk + (size_t)t * kv_dim + h * head_dim,
+                                          ct, st, m->rope_dim, s->rope_mode);
+                }
+                memcpy(K + (size_t)(base + t) * kv_dim,
+                       s->bk + (size_t)t * kv_dim, kv_dim * sizeof(float));
+                memcpy(V + (size_t)(base + t) * kv_dim,
+                       s->bv + (size_t)t * kv_dim, kv_dim * sizeof(float));
+            }
+
+            memset(s->battn, 0, (size_t)T * n_embd * sizeof(float));
+            float scale = 1.0f / sqrtf((float)head_dim);
+            for (uint32_t t = 0; t < T; t++) {
+                uint32_t pos = base + t;
+                for (uint32_t h = 0; h < m->n_head; h++) {
+                    uint32_t kvh = h / group;
+                    const float *qh = s->bq + (size_t)t * n_embd + h * head_dim;
+                    float *scores = s->attn_scores;
+                    float mx = -INFINITY;
+                    for (uint32_t tt = 0; tt <= pos; tt++) {
+                        const float *kt = K + (size_t)tt * kv_dim + kvh * head_dim;
+                        float d = 0.0f;
+                        for (uint32_t d_i = 0; d_i < head_dim; d_i++) d += qh[d_i] * kt[d_i];
+                        d *= scale;
+                        scores[tt] = d;
+                        if (d > mx) mx = d;
+                    }
+                    float sum = 0.0f;
+                    for (uint32_t tt = 0; tt <= pos; tt++) {
+                        scores[tt] = expf(scores[tt] - mx);
+                        sum += scores[tt];
+                    }
+                    float inv = 1.0f / sum;
+                    float *oh = s->battn + (size_t)t * n_embd + h * head_dim;
+                    for (uint32_t tt = 0; tt <= pos; tt++) {
+                        float p = scores[tt] * inv;
+                        if (p == 0.0f) continue;
+                        const float *vt = V + (size_t)tt * kv_dim + kvh * head_dim;
+                        for (uint32_t d_i = 0; d_i < head_dim; d_i++) oh[d_i] += p * vt[d_i];
+                    }
+                }
+            }
+
+            /* attn output projection (reuse dead bq) + residual */
+            bood_matmat(L->attn_out, s->battn, s->bq, T);
+            for (uint32_t t = 0; t < T; t++)
+                for (uint32_t i = 0; i < n_embd; i++)
+                    s->bx[(size_t)t * n_embd + i] += s->bq[(size_t)t * n_embd + i];
+
+            /* ---- feed-forward (SwiGLU) ---- */
+            for (uint32_t t = 0; t < T; t++)
+                rmsnorm(s->bx + (size_t)t * n_embd,
+                        (const float *)L->ffn_norm->data,
+                        s->bx_norm + (size_t)t * n_embd, n_embd, m->rms_eps);
+            bood_matmat(L->ffn_gate, s->bx_norm, s->bff_gate, T);
+            bood_matmat(L->ffn_up, s->bx_norm, s->bff_up, T);
+            for (uint32_t t = 0; t < T; t++) {
+                const float *gate = s->bff_gate + (size_t)t * m->n_ff;
+                const float *up = s->bff_up + (size_t)t * m->n_ff;
+                float *mid = s->bff_mid + (size_t)t * m->n_ff;
+                for (uint32_t i = 0; i < m->n_ff; i++) {
+                    float g = gate[i];
+                    float silu = g / (1.0f + expf(-g));
+                    mid[i] = silu * up[i];
+                }
+            }
+            bood_matmat(L->ffn_down, s->bff_mid, s->bq, T);
+            for (uint32_t t = 0; t < T; t++)
+                for (uint32_t i = 0; i < n_embd; i++)
+                    s->bx[(size_t)t * n_embd + i] += s->bq[(size_t)t * n_embd + i];
+        }
+
+        done += T;
+        if (done >= n_tokens) {
+            /* logits for the last token of the whole prompt only */
+            rmsnorm(s->bx + (size_t)(T - 1) * n_embd,
+                    (const float *)m->output_norm->data, s->x_norm,
+                    n_embd, m->rms_eps);
+            const bood_tensor_t *out_w = m->output ? m->output : m->tok_embd;
+            bood_matvec(out_w, s->x_norm, s->logits);
+            *logits_out = s->logits;
+        }
+    }
     return 0;
 }
 

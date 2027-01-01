@@ -1,5 +1,6 @@
 # Bood build — CPU engine. For GPU backends see gpu/README.md.
 CC      ?= cc
+PYTHON  ?= python3
 CFLAGS  ?= -O3 -march=native -fno-math-errno -Wall -Wextra -Wno-unused-parameter
 CFLAGS  += -std=c11 -D_POSIX_C_SOURCE=200809L -fopenmp
 LDLIBS  := -lm -lpthread
@@ -24,7 +25,24 @@ portable: bood-portable
 bood-portable: $(SRCS) $(HDRS)
 	$(CC) -O3 -std=c11 -D_POSIX_C_SOURCE=200809L -fopenmp -o $@ $(SRCS) $(LDLIBS)
 
+# Correctness: tiny synthetic GGUFs vs the independent NumPy reference
+# (tools/reference.py), plus a batched-prefill generation smoke run.
+# Requires: $(PYTHON) with numpy installed (pip install numpy).
+test: bood
+	@set -e; \
+	tmp=$$(mktemp -d); \
+	trap 'rm -rf $$tmp' EXIT; \
+	for q in f32 q8_0 q4_0; do \
+		$(PYTHON) tools/make_tiny_gguf.py --quant $$q --out $$tmp/tiny-$$q.gguf; \
+	done; \
+	$(PYTHON) tools/reference.py $$tmp/tiny-f32.gguf --bood ./bood; \
+	$(PYTHON) tools/reference.py $$tmp/tiny-q8_0.gguf --bood ./bood --tol 0.05; \
+	$(PYTHON) tools/reference.py $$tmp/tiny-q4_0.gguf --bood ./bood --tol 0.05; \
+	./bood run -m $$tmp/tiny-q4_0.gguf --prompt-tokens 10,20,30,40,50 \
+		-n 8 --greedy --no-chat -t 2 >/dev/null; \
+	echo "make test: all passed"
+
 clean:
 	rm -f bood bood-portable libbood.so
 
-.PHONY: all clean portable
+.PHONY: all clean portable test
