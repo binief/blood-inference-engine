@@ -42,6 +42,20 @@ enum {
     BOOD_GGML_IQ2_S   = 22,
     BOOD_GGML_IQ4_XS  = 23,
     BOOD_GGML_IQ1_M   = 29,
+    /* ik_llama IQ-K super-block quants (ggml ids; scalar dequant) */
+    BOOD_GGML_IQ2_K   = 137,
+    BOOD_GGML_IQ3_K   = 138,
+    BOOD_GGML_IQ4_K   = 139,
+    BOOD_GGML_IQ5_K   = 140,
+    BOOD_GGML_IQ6_K   = 141,
+    /* ik_llama Agention trellis quants: INTERNAL ids (on-disk 144-149,
+       remapped at load when agention.trellis.state_bits==15 is present) */
+    BOOD_GGML_TQK6    = 162,
+    BOOD_GGML_TQK7    = 163,
+    BOOD_GGML_TQ2_T   = 164,
+    BOOD_GGML_TQP5    = 165,
+    BOOD_GGML_TQP6    = 166,
+    BOOD_GGML_TQP7    = 167,
 };
 
 /* ---- strings pointing into the mmap'ed file (not NUL-terminated) ---- */
@@ -193,6 +207,10 @@ void bood_pack_grouped(bood_model_t *m);
 /* Matvec against one expert slab of a 3D [in, out, n_expert] tensor. */
 void bood_matvec_expert(const bood_tensor_t *w, uint32_t expert,
                         const float *x, float *y);
+/* Batched matmat against one expert slab ([ntok][ncol] -> [ntok][nrow]);
+   used by grouped MoE prefill. */
+void bood_matmat_expert(const bood_tensor_t *w, uint32_t expert,
+                        const float *x, float *y, uint32_t ntok);
 float bood_fp16_to_f32(uint16_t h);
 int   bood_ggml_block_size(uint32_t type);
 int   bood_ggml_type_size(uint32_t type);
@@ -251,9 +269,12 @@ typedef struct bood_session {
              fp32 scales kv_ks/kv_vs; reads dequantize into k_deq/v_deq.
          4 = same scales, but values nibble-packed (call it Q4_0 KV):
              (head_dim+1)/2 bytes per slice, nibble = signed + 8.
-       kv_quant is chosen at session creation (BOOD_KV_Q8=1 /
-       BOOD_KV_Q4=1, Q4 wins if both set). Decode has integer fast
-       paths for both quantized modes on AVX-512-VNNI builds. */
+       kv_quant is chosen at session creation: BOOD_KV_Q4=1 /
+       BOOD_KV_Q8=1 select modes 4/8 (Q4 wins if both set), either
+       set to 0 forces F32; when neither is set, long-context
+       sessions (n_ctx >= 1024) default to Q8, shorter ones to F32.
+       Decode has integer fast paths for both quantized modes on
+       AVX-512-VNNI builds. */
     float *kv_k; /* [n_layer][n_ctx][n_kv_dim] elements, head-major order */
     float *kv_v;
     int      kv_quant; /* 0 = F32, 8 = Q8_0 KV, 4 = Q4_0 KV */
@@ -282,6 +303,12 @@ typedef struct bood_session {
     float   *moe_w;      /* [n_expert_used] renormalized top-k weights */
     int32_t *moe_idx;    /* [n_expert_used] selected experts */
     float   *moe_tmp;    /* [n_embd] per-expert output scratch */
+    /* grouped MoE prefill scratch ([batch_cap] rows; routes per token) */
+    float   *moe_gx;     /* [batch_cap][n_embd] gathered token inputs */
+    float   *moe_tg;     /* [batch_cap][n_ff] gathered gate rows */
+    float   *moe_tu;     /* [batch_cap][n_ff] gathered up rows (silu in place) */
+    float   *moe_rw;     /* [batch_cap][n_expert_used] routing weights */
+    int32_t *moe_ridx;   /* [batch_cap][n_expert_used] routing experts */
     uint64_t spec_stats[3]; /* lookup speculation counters (engine.c) */
 } bood_session_t;
 
@@ -336,6 +363,18 @@ int bood_generate_spec(bood_session_t *s, const int32_t *prompt,
                        const bood_sample_params_t *sp, uint64_t *rng,
                        int draft_max, int32_t *out_tokens,
                        uint64_t *stats, double *prefill_s, double *decode_s);
+/* Same, but drafts come from a draft model (classic speculative
+   decoding) instead of n-gram lookup. draft_s may be NULL (ngram).
+   The draft model must share the target's vocab_size (draft tokens
+   are target token ids); its KV positions >= the last synced prefix
+   are overwritten each round, so rejected drafts need no rollback.
+   Output tokens are identical to plain greedy target decoding. */
+int bood_generate_spec_model(bood_session_t *s, bood_session_t *draft_s,
+                             const int32_t *prompt,
+                             uint32_t n_prompt, int max_new,
+                             const bood_sample_params_t *sp, uint64_t *rng,
+                             int draft_max, int32_t *out_tokens,
+                             uint64_t *stats, double *prefill_s, double *decode_s);
 
 /* ---- FFI-friendly API (blood_api.c) ------------------------------------- */
 /* Deliberately boring C ABI for Blood (and any other FFI) front-ends:

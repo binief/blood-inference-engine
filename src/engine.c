@@ -327,8 +327,14 @@ bood_session_t *bood_session_new(bood_model_t *m, uint32_t n_ctx,
     uint32_t q_buf = q_dim > m->n_embd ? q_dim : m->n_embd; /* q reused for n_embd-wide outputs too */
     size_t kv_size = (size_t)m->n_layer * n_ctx * kv_dim;
     { const char *kq4 = getenv("BOOD_KV_Q4"), *kve = getenv("BOOD_KV_Q8");
-      s->kv_quant = (kq4 && atoi(kq4) != 0) ? 4
-                  : (kve && atoi(kve) != 0) ? 8 : 0; }
+      /* Explicit env wins (Q4 over Q8); either var set to 0 forces F32.
+         Unset: default to Q8 KV for long-context sessions (n_ctx >= 1024),
+         where F32 KV bandwidth dominates decode (measured: ~neutral at
+         224 tokens, +64% at 3936) and KV memory drops 4x. */
+      if (kq4 && atoi(kq4) != 0) s->kv_quant = 4;
+      else if (kve && atoi(kve) != 0) s->kv_quant = 8;
+      else if (kq4 || kve) s->kv_quant = 0;
+      else s->kv_quant = (n_ctx >= 1024) ? 8 : 0; }
     if (s->kv_quant == 8) {
         size_t kv_scales = (size_t)m->n_layer * m->n_head_kv * n_ctx;
         s->kv_kq = (int8_t *)malloc(kv_size);
@@ -381,6 +387,11 @@ bood_session_t *bood_session_new(bood_model_t *m, uint32_t n_ctx,
         s->moe_w = (float *)malloc((size_t)m->n_expert_used * sizeof(float));
         s->moe_idx = (int32_t *)malloc((size_t)m->n_expert_used * sizeof(int32_t));
         s->moe_tmp = (float *)malloc((size_t)m->n_embd * sizeof(float));
+        s->moe_gx = (float *)malloc((size_t)bc * m->n_embd * sizeof(float));
+        s->moe_tg = (float *)malloc((size_t)bc * m->n_ff * sizeof(float));
+        s->moe_tu = (float *)malloc((size_t)bc * m->n_ff * sizeof(float));
+        s->moe_rw = (float *)malloc((size_t)bc * m->n_expert_used * sizeof(float));
+        s->moe_ridx = (int32_t *)malloc((size_t)bc * m->n_expert_used * sizeof(int32_t));
     }
     if (half > 0) {
         s->rope_inv_freq = (float *)malloc(half * sizeof(float));
@@ -400,7 +411,8 @@ bood_session_t *bood_session_new(bood_model_t *m, uint32_t n_ctx,
         !s->logits || !s->bx || !s->bx_norm || !s->bq || !s->bk || !s->bv ||
         !s->battn || !s->bff_gate || !s->bff_up || !s->bff_mid ||
         (m->n_expert > 0 && (!s->moe_logits || !s->moe_w || !s->moe_idx ||
-                             !s->moe_tmp)) ||
+                             !s->moe_tmp || !s->moe_gx || !s->moe_tg ||
+                             !s->moe_tu || !s->moe_rw || !s->moe_ridx)) ||
         (half > 0 && (!s->rope_inv_freq || !s->rope_cos || !s->rope_sin))) {
         snprintf(errbuf, errcap, "out of memory allocating session (ctx=%u)", n_ctx);
         bood_session_free(s);
@@ -415,6 +427,8 @@ void bood_session_free(bood_session_t *s) {
     free(s->kv_kq); free(s->kv_vq); free(s->kv_ks); free(s->kv_vs);
     free(s->k_deq); free(s->v_deq); free(s->blogits);
     free(s->moe_logits); free(s->moe_w); free(s->moe_idx); free(s->moe_tmp);
+    free(s->moe_gx); free(s->moe_tg); free(s->moe_tu);
+    free(s->moe_rw); free(s->moe_ridx);
     free(s->x); free(s->x_norm); free(s->q); free(s->k); free(s->v);
     free(s->attn); free(s->attn_scores);
     free(s->ff_gate); free(s->ff_up); free(s->ff_mid); free(s->logits);
@@ -1183,20 +1197,71 @@ static int eval_prompt_impl(bood_session_t *s, const int32_t *tokens,
                         s->bx_norm + (size_t)t * n_embd, n_embd, m->rms_eps);
             PROF_REC(s, BOOD_P_NORM);
             if (L->ffn_gate_inp) {
-                /* per-token expert matvecs (correctness first; grouping
-                   tokens by expert is a later optimization) */
+                /* Grouped expert prefill: route every token, then run
+                   each expert once over its gathered token subset
+                   (batched matmat) instead of per-token matvecs —
+                   expert weights stream once per chunk per used
+                   expert. Accumulators live in bq rows at q_buf stride
+                   (the old per-token loop used n_embd stride, which
+                   aliases rows when q_buf > n_embd on decoupled-head
+                   MoE models). */
+                uint32_t used = m->n_expert_used < m->n_expert
+                                ? m->n_expert_used : m->n_expert;
+                uint32_t q_buf = q_dim > n_embd ? q_dim : n_embd;
+                memset(s->bq, 0, (size_t)T * q_buf * sizeof(float));
                 for (uint32_t t = 0; t < T; t++) {
-                    const float *xn = s->bx_norm + (size_t)t * n_embd;
-                    float *acc = s->bq + (size_t)t * n_embd;
-                    moe_route(s, L, xn);
-                    memset(acc, 0, n_embd * sizeof(float));
-                    moe_ffn_accum(s, L, xn, acc,
-                                  s->bff_gate + (size_t)t * m->n_ff,
-                                  s->bff_up + (size_t)t * m->n_ff,
-                                  s->bff_mid + (size_t)t * m->n_ff);
-                    for (uint32_t i = 0; i < n_embd; i++)
-                        s->bx[(size_t)t * n_embd + i] += acc[i];
+                    moe_route(s, L, s->bx_norm + (size_t)t * n_embd);
+                    memcpy(s->moe_ridx + (size_t)t * used, s->moe_idx,
+                           used * sizeof(int32_t));
+                    memcpy(s->moe_rw + (size_t)t * used, s->moe_w,
+                           used * sizeof(float));
                 }
+                for (uint32_t e = 0; e < m->n_expert; e++) {
+                    uint32_t toks[BOOD_PREFILL_CHUNK];
+                    float ws[BOOD_PREFILL_CHUNK];
+                    uint32_t cnt = 0;
+                    for (uint32_t t = 0; t < T; t++)
+                        for (uint32_t k = 0; k < used; k++)
+                            if ((uint32_t)s->moe_ridx[(size_t)t * used + k] == e) {
+                                toks[cnt] = t;
+                                ws[cnt] = s->moe_rw[(size_t)t * used + k];
+                                cnt++;
+                            }
+                    if (!cnt) continue;
+                    for (uint32_t j = 0; j < cnt; j++)
+                        memcpy(s->moe_gx + (size_t)j * n_embd,
+                               s->bx_norm + (size_t)toks[j] * n_embd,
+                               n_embd * sizeof(float));
+                    bood_matmat_expert(L->ffn_gate_exps, e, s->moe_gx,
+                                       s->moe_tg, cnt);
+                    bood_matmat_expert(L->ffn_up_exps, e, s->moe_gx,
+                                       s->moe_tu, cnt);
+                    for (uint32_t j = 0; j < cnt; j++)
+                        silu_mul(s->moe_tg + (size_t)j * m->n_ff,
+                                 s->moe_tu + (size_t)j * m->n_ff,
+                                 s->moe_tu + (size_t)j * m->n_ff, m->n_ff);
+                    bood_matmat_expert(L->ffn_down_exps, e, s->moe_tu,
+                                       s->moe_gx, cnt);
+                    for (uint32_t j = 0; j < cnt; j++)
+                        axpy_f32(s->bq + (size_t)toks[j] * q_buf, ws[j],
+                                 s->moe_gx + (size_t)j * n_embd, n_embd);
+                }
+                if (L->ffn_gate_shexp && L->ffn_up_shexp && L->ffn_down_shexp) {
+                    bood_matmat(L->ffn_gate_shexp, s->bx_norm, s->bff_gate, T);
+                    bood_matmat(L->ffn_up_shexp, s->bx_norm, s->bff_up, T);
+                    for (uint32_t t = 0; t < T; t++)
+                        silu_mul(s->bff_gate + (size_t)t * m->n_ff,
+                                 s->bff_up + (size_t)t * m->n_ff,
+                                 s->bff_mid + (size_t)t * m->n_ff, m->n_ff);
+                    bood_matmat(L->ffn_down_shexp, s->bff_mid, s->moe_gx, T);
+                    for (uint32_t t = 0; t < T; t++)
+                        axpy_f32(s->bq + (size_t)t * q_buf, 1.0f,
+                                 s->moe_gx + (size_t)t * n_embd, n_embd);
+                }
+                for (uint32_t t = 0; t < T; t++)
+                    for (uint32_t i = 0; i < n_embd; i++)
+                        s->bx[(size_t)t * n_embd + i] +=
+                            s->bq[(size_t)t * q_buf + i];
                 PROF_REC(s, BOOD_P_MATMUL);
                 PROF_REC(s, BOOD_P_GLUE);
             } else {
@@ -1459,13 +1524,16 @@ static uint32_t argmax_f32(const float *v, uint32_t n) {
     return b;
 }
 
-int bood_generate_spec(bood_session_t *s, const int32_t *prompt,
+static int generate_spec_impl(bood_session_t *s, bood_session_t *draft_s,
+                              const int32_t *prompt,
                        uint32_t n_prompt, int max_new,
                        const bood_sample_params_t *sp, uint64_t *rng,
                        int draft_max, int32_t *out_tokens,
                        uint64_t *stats, double *prefill_s, double *decode_s) {
     bood_model_t *m = s->model;
     if (!s || !out_tokens || max_new <= 0) return -1;
+    if (draft_s && draft_s->model->vocab_size != m->vocab_size)
+        draft_s = NULL; /* token ids would be meaningless to the target */
     if (draft_max < 1) draft_max = 1;
     if (draft_max > 32) draft_max = 32;
     uint64_t st[3] = {0, 0, 0};
@@ -1511,6 +1579,8 @@ int bood_generate_spec(bood_session_t *s, const int32_t *prompt,
 
     int32_t pending = (int32_t)argmax_f32(logits, m->vocab_size);
     int done = 0;
+    uint32_t draft_sync = 0; /* draft KV is valid for hist[0..draft_sync) */
+    const float *dlogits = NULL;
     while (out_n < max_new && !done) {
         int32_t nt = pending;
         if (nt == eos) break;
@@ -1519,7 +1589,35 @@ int bood_generate_spec(bood_session_t *s, const int32_t *prompt,
         if (out_n >= max_new) break;
         uint32_t pos = hist_n - 1; /* position of nt (unevaluated) */
         if (pos >= s->n_ctx) break;
-        int k = find_draft(hist, hist_n, draft, draft_max);
+        int k = 0;
+        if (draft_s) {
+            /* Sync draft KV to hist[0..hist_n): positions in
+               [draft_sync, hist_n) are unfed or hold tokens rejected
+               last round; re-feeding the correct tokens overwrites
+               them. Then draft greedily up to draft_max tokens. */
+            if (draft_sync < hist_n &&
+                eval_prompt_impl(draft_s, hist + draft_sync,
+                                 hist_n - draft_sync, draft_sync,
+                                 NULL, &dlogits) != 0) {
+                done = 1; break;
+            }
+            draft_sync = hist_n;
+            uint32_t kmax = (uint32_t)draft_max;
+            if (hist_n + kmax > draft_s->n_ctx)
+                kmax = draft_s->n_ctx > hist_n ? draft_s->n_ctx - hist_n : 0;
+            int32_t deos = draft_s->model->eos_id;
+            int32_t dtok = (int32_t)argmax_f32(dlogits, m->vocab_size);
+            while (k < (int)kmax && dlogits) {
+                draft[k++] = dtok;
+                if (dtok == deos || k >= (int)kmax) break;
+                if (bood_eval_token(draft_s, dtok,
+                                    hist_n + (uint32_t)k - 1,
+                                    &dlogits) != 0) break;
+                dtok = (int32_t)argmax_f32(dlogits, m->vocab_size);
+            }
+        } else {
+            k = find_draft(hist, hist_n, draft, draft_max);
+        }
         if (pos + 1 + (uint32_t)k > s->n_ctx)
             k = (int)(s->n_ctx - pos - 1);
         if (k < 0) k = 0;
@@ -1554,4 +1652,23 @@ int bood_generate_spec(bood_session_t *s, const int32_t *prompt,
     if (decode_s) *decode_s = (prof_now_ns_early() - t1) * 1e-9;
     free(all_logits); free(draft); free(hist);
     return out_n;
+}
+
+int bood_generate_spec(bood_session_t *s, const int32_t *prompt,
+                       uint32_t n_prompt, int max_new,
+                       const bood_sample_params_t *sp, uint64_t *rng,
+                       int draft_max, int32_t *out_tokens,
+                       uint64_t *stats, double *prefill_s, double *decode_s) {
+    return generate_spec_impl(s, NULL, prompt, n_prompt, max_new, sp, rng,
+                              draft_max, out_tokens, stats, prefill_s, decode_s);
+}
+
+int bood_generate_spec_model(bood_session_t *s, bood_session_t *draft_s,
+                             const int32_t *prompt,
+                             uint32_t n_prompt, int max_new,
+                             const bood_sample_params_t *sp, uint64_t *rng,
+                             int draft_max, int32_t *out_tokens,
+                             uint64_t *stats, double *prefill_s, double *decode_s) {
+    return generate_spec_impl(s, draft_s, prompt, n_prompt, max_new, sp, rng,
+                              draft_max, out_tokens, stats, prefill_s, decode_s);
 }

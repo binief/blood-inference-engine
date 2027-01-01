@@ -18,6 +18,8 @@ GGML_F16, GGML_F32 = 1, 0
 GGML_Q2_K, GGML_Q3_K, GGML_Q4_K, GGML_Q5_K, GGML_Q6_K = 10, 11, 12, 13, 14
 GGML_IQ2_XXS, GGML_IQ2_XS, GGML_IQ3_XXS, GGML_IQ1_S = 16, 17, 18, 19
 GGML_IQ4_NL, GGML_IQ3_S, GGML_IQ2_S, GGML_IQ4_XS, GGML_IQ1_M = 20, 21, 22, 23, 29
+GGML_IQ2_K, GGML_IQ3_K, GGML_IQ4_K, GGML_IQ5_K, GGML_IQ6_K = 137, 138, 139, 140, 141
+GGML_TQK6, GGML_TQK7, GGML_TQ2_T, GGML_TQP5, GGML_TQP6, GGML_TQP7 = 162, 163, 164, 165, 166, 167
 _TYPE_SIZE = {GGML_F32: (1, 4), GGML_F16: (1, 2), 2: (32, 18), 3: (32, 20),
               6: (32, 22), 7: (32, 24), 8: (32, 34),
               GGML_Q2_K: (256, 84), GGML_Q3_K: (256, 110),
@@ -27,7 +29,13 @@ _TYPE_SIZE = {GGML_F32: (1, 4), GGML_F16: (1, 2), 2: (32, 18), 3: (32, 20),
               GGML_IQ2_S: (256, 82), GGML_IQ3_XXS: (256, 98),
               GGML_IQ3_S: (256, 110), GGML_IQ1_S: (256, 50),
               GGML_IQ1_M: (256, 56), GGML_IQ4_NL: (32, 18),
-              GGML_IQ4_XS: (256, 136)}
+              GGML_IQ4_XS: (256, 136),
+              GGML_IQ2_K: (256, 76), GGML_IQ3_K: (256, 110),
+              GGML_IQ4_K: (256, 144), GGML_IQ5_K: (256, 176),
+              GGML_IQ6_K: (256, 212),
+              GGML_TQK6: (128, 26), GGML_TQK7: (128, 30),
+              GGML_TQ2_T: (128, 34), GGML_TQP5: (128, 42),
+              GGML_TQP6: (128, 50), GGML_TQP7: (128, 58)}
 
 
 def _f16(arr2):
@@ -108,6 +116,18 @@ class GGUF:
             (tp,) = take("<I")
             (off,) = take("<Q")
             self.tensors[name] = (dims, tp, off)
+        # Agention trellis files store TQ types under colliding disk ids
+        # 144-149; agention.trellis.state_bits (must be 15) remaps them.
+        trellis_bits = self.kv.get("agention.trellis.state_bits")
+        if trellis_bits is not None:
+            if trellis_bits != 15:
+                raise ValueError(
+                    f"unsupported agention.trellis.state_bits: {trellis_bits}")
+            remap = {144: GGML_TQ2_T, 145: GGML_TQK6, 146: GGML_TQK7,
+                     147: GGML_TQP5, 148: GGML_TQP6, 149: GGML_TQP7}
+            for _name, (_dims, _tp, _off) in list(self.tensors.items()):
+                if _tp in remap:
+                    self.tensors[_name] = (_dims, remap[_tp], _off)
         alignment = self.kv.get("general.alignment", 32)
         data_start = (pos + alignment - 1) // alignment * alignment
         self.data_start = data_start
@@ -406,4 +426,195 @@ class GGUF:
                 np.where(qh[..., 1] & 0x80, -0.125, 0.125)], axis=-1).astype(np.float32)
             grid = _iq.iq1s_grid_int8[gidx].astype(np.float32)
             return (dl[..., None] * (grid + delta[..., None])).reshape(rows, cols)
+        if tp == GGML_IQ2_K:
+            sb = cols // 256
+            arr = np.frombuffer(raw, dtype=np.uint8).reshape(rows, sb, 76)
+            d = _f16(arr[:, :, 0:2])
+            extra = arr[:, :, 2:4].copy().view("<u2")[:, :, 0].astype(np.int32)
+            scales = arr[:, :, 4:12].astype(np.int32)
+            qs = arr[:, :, 12:76]
+            tab = _iq.iq2nl_values.astype(np.float32)
+            out = np.empty((rows, sb, 256), dtype=np.float32)
+            for ib in range(8):
+                dl1 = d * ((scales[:, :, ib] & 0xF) - 8).astype(np.float32)
+                dl2 = d * ((scales[:, :, ib] >> 4) - 8).astype(np.float32)
+                eb = (extra >> (2 * ib)) & 3
+                shift = 2 * (ib % 4)
+                qb = qs[:, :, (ib // 4) * 32:(ib // 4) * 32 + 32]
+                idx_lo = ((qb[:, :, :16] >> shift) & 3).astype(np.int32)
+                idx_hi = ((qb[:, :, 16:] >> shift) & 3).astype(np.int32)
+                val_lo = tab[idx_lo + ((eb & 1) * 4)[:, :, None]]
+                val_hi = tab[idx_hi + (((eb >> 1) & 1) * 4)[:, :, None]]
+                out[:, :, ib * 32:ib * 32 + 16] = dl1[:, :, None] * val_lo
+                out[:, :, ib * 32 + 16:ib * 32 + 32] = dl2[:, :, None] * val_hi
+            return out.reshape(rows, cols)
+        if tp == GGML_IQ3_K:
+            sb = cols // 256
+            arr = np.frombuffer(raw, dtype=np.uint8).reshape(rows, sb, 110)
+            d = _f16(arr[:, :, 0:2])
+            extra = arr[:, :, 2:4].copy().view("<u2")[:, :, 0].astype(np.int32)
+            sch = arr[:, :, 4:6].copy().view("<u2")[:, :, 0].astype(np.int32)
+            sl = arr[:, :, 6:14].astype(np.int32)
+            qs = arr[:, :, 14:78]
+            qh = arr[:, :, 78:110]
+            tab = _iq.iq3nl_values.astype(np.float32)
+            out = np.empty((rows, sb, 256), dtype=np.float32)
+            for ib in range(8):
+                sh = (sch >> (2 * ib)) & 3
+                dl1 = d * ((2 * (sl[:, :, ib] & 0xF) + 1) *
+                           np.where(sh & 1, -1.0, 1.0)).astype(np.float32)
+                dl2 = d * ((2 * (sl[:, :, ib] >> 4) + 1) *
+                           np.where(sh & 2, -1.0, 1.0)).astype(np.float32)
+                shift_l = 2 * (ib % 4)
+                shift_h = ib % 8
+                qb = qs[:, :, (ib // 4) * 32:(ib // 4) * 32 + 32]
+                idx_lo = (((qb[:, :, :16] >> shift_l) & 3) |
+                          (((qh[:, :, :16] >> shift_h) & 1) << 2)).astype(np.int32)
+                idx_hi = (((qb[:, :, 16:] >> shift_l) & 3) |
+                          (((qh[:, :, 16:] >> shift_h) & 1) << 2)).astype(np.int32)
+                eb = (extra >> (2 * ib)) & 3
+                val_lo = tab[idx_lo + ((eb & 1) * 8)[:, :, None]]
+                val_hi = tab[idx_hi + (((eb >> 1) & 1) * 8)[:, :, None]]
+                out[:, :, ib * 32:ib * 32 + 16] = dl1[:, :, None] * val_lo
+                out[:, :, ib * 32 + 16:ib * 32 + 32] = dl2[:, :, None] * val_hi
+            return out.reshape(rows, cols)
+        if tp == GGML_IQ4_K:
+            sb = cols // 256
+            arr = np.frombuffer(raw, dtype=np.uint8).reshape(rows, sb, 144)
+            d = _f16(arr[:, :, 0:2])
+            extra = arr[:, :, 2:4].copy().view("<u2")[:, :, 0].astype(np.int32)
+            shb = arr[:, :, 4:8].astype(np.int32)
+            sl = arr[:, :, 8:16].astype(np.int32)
+            qs = arr[:, :, 16:144].reshape(rows, sb, 8, 16)
+            tab = np.concatenate([_iq.kvalues_iq4nl, _iq.iq4k_values_p1]).astype(np.float32)
+            out = np.empty((rows, sb, 256), dtype=np.float32)
+            for ib in range(8):
+                sh = (shb[:, :, ib // 2] >> (4 * (ib % 2))) & 0xF
+                dl1 = d * (((sl[:, :, ib] & 0xF) | ((sh << 4) & 0x30)) - 32).astype(np.float32)
+                dl2 = d * (((sl[:, :, ib] >> 4) | ((sh << 2) & 0x30)) - 32).astype(np.float32)
+                eb = (extra >> (2 * ib)) & 3
+                qb = qs[:, :, ib]
+                val_lo = tab[(qb & 0xF).astype(np.int32) + ((eb & 1) * 16)[:, :, None]]
+                val_hi = tab[(qb >> 4).astype(np.int32) + (((eb >> 1) & 1) * 16)[:, :, None]]
+                out[:, :, ib * 32:ib * 32 + 16] = dl1[:, :, None] * val_lo
+                out[:, :, ib * 32 + 16:ib * 32 + 32] = dl2[:, :, None] * val_hi
+            return out.reshape(rows, cols)
+        if tp == GGML_IQ5_K:
+            sb = cols // 256
+            arr = np.frombuffer(raw, dtype=np.uint8).reshape(rows, sb, 176)
+            d = _f16(arr[:, :, 0:2])
+            extra = arr[:, :, 2:4].copy().view("<u2")[:, :, 0].astype(np.int32)
+            shb = arr[:, :, 4:8].astype(np.int32)
+            sl = arr[:, :, 8:16].astype(np.int32)
+            qs = arr[:, :, 16:144]
+            qh = arr[:, :, 144:176]
+            tab = _iq.iq5nl_values.astype(np.float32)
+            out = np.empty((rows, sb, 256), dtype=np.float32)
+            for ib in range(4):
+                sh = shb[:, :, ib]
+                dl1 = d * (((sl[:, :, 2 * ib] & 0xF) | ((sh << 4) & 0x30)) - 32).astype(np.float32)
+                dl2 = d * (((sl[:, :, 2 * ib] >> 4) | ((sh << 2) & 0x30)) - 32).astype(np.float32)
+                dl3 = d * (((sl[:, :, 2 * ib + 1] & 0xF) | (sh & 0x30)) - 32).astype(np.float32)
+                dl4 = d * (((sl[:, :, 2 * ib + 1] >> 4) | ((sh >> 2) & 0x30)) - 32).astype(np.float32)
+                eb = (extra >> (4 * ib)) & 0xF
+                shift = 2 * ib
+                qb = qs[:, :, ib * 32:ib * 32 + 32]
+                idx1 = ((qb[:, :, :16] & 0xF) |
+                        (((qh[:, :, :16] >> shift) & 1) << 4)).astype(np.int32)
+                idx2 = ((qb[:, :, 16:] & 0xF) |
+                        (((qh[:, :, 16:] >> shift) & 1) << 4)).astype(np.int32)
+                idx3 = ((qb[:, :, :16] >> 4) |
+                        (((qh[:, :, :16] >> shift) & 2) << 3)).astype(np.int32)
+                idx4 = ((qb[:, :, 16:] >> 4) |
+                        (((qh[:, :, 16:] >> shift) & 2) << 3)).astype(np.int32)
+                v1 = tab[idx1 + ((eb & 1) << 5)[:, :, None]]
+                v2 = tab[idx2 + (((eb >> 1) & 1) << 5)[:, :, None]]
+                v3 = tab[idx3 + (((eb >> 2) & 1) << 5)[:, :, None]]
+                v4 = tab[idx4 + (((eb >> 3) & 1) << 5)[:, :, None]]
+                base = ib * 64
+                out[:, :, base:base + 16] = dl1[:, :, None] * v1
+                out[:, :, base + 16:base + 32] = dl2[:, :, None] * v2
+                out[:, :, base + 32:base + 48] = dl3[:, :, None] * v3
+                out[:, :, base + 48:base + 64] = dl4[:, :, None] * v4
+            return out.reshape(rows, cols)
+        if tp == GGML_IQ6_K:
+            sb = cols // 256
+            arr = np.frombuffer(raw, dtype=np.uint8).reshape(rows, sb, 212)
+            d = _f16(arr[:, :, 0:2])
+            extra = arr[:, :, 2:4].copy().view("<u2")[:, :, 0].astype(np.int32)
+            sl = arr[:, :, 4:20].copy().view("<i1")[:, :, :].astype(np.float32)
+            qs = arr[:, :, 20:148]
+            qh = arr[:, :, 148:212]
+            out = np.empty((rows, sb, 256), dtype=np.float32)
+            A_, B_, C_, D_ = -127.0, 6.2568, 0.11218, 0.0011972
+            for ib in range(4):
+                eb = (extra >> (4 * ib)) & 0xF
+                shift = 4 * (ib % 2)
+                qhb = qh[:, :, (ib // 2) * 32:(ib // 2) * 32 + 32]
+                qb = qs[:, :, ib * 32:ib * 32 + 32]
+                q1 = ((qb[:, :, :16] & 0xF) |
+                      (((qhb[:, :, :16] >> shift) & 3) << 4)).astype(np.float32)
+                q2 = ((qb[:, :, 16:] & 0xF) |
+                     (((qhb[:, :, 16:] >> shift) & 3) << 4)).astype(np.float32)
+                q3 = ((qb[:, :, :16] >> 4) |
+                      (((qhb[:, :, :16] >> shift) & 0xC) << 2)).astype(np.float32)
+                q4 = ((qb[:, :, 16:] >> 4) |
+                      (((qhb[:, :, 16:] >> shift) & 0xC) << 2)).astype(np.float32)
+                base = ib * 64
+                for k, qq in enumerate((q1, q2, q3, q4)):
+                    dl = d * sl[:, :, 4 * ib + k]
+                    m = ((eb >> k) & 1).astype(np.float32)
+                    poly = A_ + qq * (B_ + qq * (-C_ + qq * D_)) + m[:, :, None]
+                    out[:, :, base + 16 * k:base + 16 * k + 16] = dl[:, :, None] * poly
+            return out.reshape(rows, cols)
+        if tp in (GGML_TQK6, GGML_TQK7, GGML_TQ2_T, GGML_TQP5, GGML_TQP6, GGML_TQP7):
+            sb = cols // 128
+            if tp == GGML_TQK6:
+                kb, bsz, mode = 6, 26, "tqk"
+            elif tp == GGML_TQK7:
+                kb, bsz, mode = 7, 30, "tqk"
+            elif tp == GGML_TQ2_T:
+                kb, bsz, mode = 8, 34, "tq2"
+            elif tp == GGML_TQP5:
+                kb, bsz, mode = 5, 42, "tqp"
+            elif tp == GGML_TQP6:
+                kb, bsz, mode = 6, 50, "tqp"
+            else:
+                kb, bsz, mode = 7, 58, "tqp"
+            arr = np.frombuffer(raw, dtype=np.uint8).reshape(rows, sb, bsz)
+            d = _f16(arr[:, :, 0:2])
+            qs = arr[:, :, 2:]
+            lut = _iq.tq2t_lut_f16.view("<f2").astype(np.float32)
+            out = np.empty((rows, sb, 128), dtype=np.float32)
+
+            def hyb(e):
+                x = (((e.astype(np.int64) >> 1) & 0x7FFF) * 0x9E3779B1) & 0xFFFFFFFF
+                return np.where(e & 1, (x >> 10) & 2047, x >> 21).astype(np.int64)
+
+            if mode == "tq2":
+                for t in range(32):
+                    s = (qs[:, :, (t + 31) % 32].astype(np.int64) << 8) | qs[:, :, t]
+                    for h in range(2):
+                        idx = hyb(2 * s + h)
+                        out[:, :, 4 * t + 2 * h] = d * lut[2 * idx]
+                        out[:, :, 4 * t + 2 * h + 1] = d * lut[2 * idx + 1]
+            else:
+                nsteps = 32 if mode == "tqk" else 64
+                bits = np.unpackbits(qs, axis=2, bitorder="little")
+                padded = np.concatenate([bits, bits[:, :, :16]], axis=2)
+                for t in range(nsteps):
+                    off = (nsteps - 1 - t) * kb
+                    w = np.zeros((rows, sb), dtype=np.int64)
+                    for b in range(16):
+                        w |= padded[:, :, off + b].astype(np.int64) << b
+                    if mode == "tqk":
+                        for h in range(2):
+                            idx = hyb(2 * w + h)
+                            out[:, :, 4 * t + 2 * h] = d * lut[2 * idx]
+                            out[:, :, 4 * t + 2 * h + 1] = d * lut[2 * idx + 1]
+                    else:
+                        idx = hyb(2 * w)
+                        out[:, :, 2 * t] = d * lut[2 * idx]
+                        out[:, :, 2 * t + 1] = d * lut[2 * idx + 1]
+            return out.reshape(rows, cols)
         raise ValueError(f"unsupported type {tp} for {name}")
