@@ -1,13 +1,15 @@
 /* GPT-2-style byte-level BPE tokenizer, as stored in GGUF files
  * (tokenizer.ggml.tokens / .merges / .token_type).
  *
- * Encoding: specials first, then an approximation of the Qwen2/GPT-4
- * pre-tokenizer regex, then byte-level BPE using merge ranks from a
- * hash table. The pre-tokenizer approximation means token boundaries
- * can differ from the reference tokenizer on exotic inputs (multiple
- * spaces, mixed scripts) — the resulting token ids are still valid
- * tokens the model understands. This is the same trade-off every
- * from-scratch engine makes; see README.
+ * Encoding: specials first, then the Qwen2/GPT-4 pre-tokenizer regex
+ * (all alternatives incl. the whitespace lookahead forms; verified
+ * chunk-for-chunk against a reference regex implementation), then
+ * byte-level BPE using merge ranks from a hash table. The one
+ * remaining approximation is Unicode character categories: \p{L}/
+ * \p{N} are approximated (ASCII letters/digits exact, White_Space
+ * exact, other non-ASCII treated as letters), so exotic scripts can
+ * still split differently from the reference — the resulting token
+ * ids are valid tokens the model understands. See README.
  *
  * Decoding reverses the byte->unicode mapping, so multi-byte UTF-8
  * characters split across tokens reassemble correctly in the byte
@@ -16,6 +18,7 @@
 #include "bood.h"
 
 #include <ctype.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -186,8 +189,11 @@ static int utf8_encode(uint32_t cp, char *out) {
 
 enum { CLS_SPACE, CLS_DIGIT, CLS_LETTER, CLS_PUNCT };
 static int classify_cp(uint32_t cp) {
+    /* ASCII whitespace + Unicode White_Space property (the regex \s set) */
     if (cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\v' ||
-        cp == '\f' || cp == 0xa0 || cp == 0x2028 || cp == 0x2029)
+        cp == '\f' || cp == 0x85 || cp == 0xa0 || cp == 0x1680 ||
+        (cp >= 0x2000 && cp <= 0x200a) || cp == 0x2028 || cp == 0x2029 ||
+        cp == 0x202f || cp == 0x205f || cp == 0x3000)
         return CLS_SPACE;
     if (cp >= '0' && cp <= '9') return CLS_DIGIT;
     if (cp >= 128) return CLS_LETTER; /* approximation for non-ASCII scripts */
@@ -207,7 +213,8 @@ static int contraction_len(const char *p, uint32_t rem) {
         for (int j = 1; j < L; j++)
             if (tolower((unsigned char)p[j]) != sufs[i][j]) { eq = false; break; }
         if (!eq) continue;
-        if (rem > (uint32_t)L && isalpha((unsigned char)p[L])) continue;
+        /* the regex has no word boundary after the suffix: "'said"
+           splits as "'s" + "aid" */
         return L;
     }
     return 0;
@@ -259,24 +266,49 @@ static uint32_t pretoken_len(const char *p, uint32_t rem) {
         return n;
     }
     if (c0 == CLS_PUNCT) {
+        /* punct run + trailing [\r\n]* (regex alt4) */
         uint32_t n = 0;
         while (n < rem) {
             uint32_t cp; int w = utf8_decode(p + n, rem - n, &cp);
             if (classify_cp(cp) != CLS_PUNCT) break;
             n += (uint32_t)w;
         }
+        while (n < rem && (p[n] == '\r' || p[n] == '\n')) n++;
         return n;
     }
-    /* whitespace run; leave the last char for the next chunk when the run
-       is followed by non-space (GPT-2 \s+(?!\S) behaviour, approximated) */
+    /* alt4 with leading space: " "? punct+ [\r\n]* — the optional char
+       is a literal space (0x20), not any whitespace. (Space+letters
+       was already handled by the prefix branch above.) */
+    if (cp0 == ' ' && rem > (uint32_t)w0) {
+        uint32_t cp1; utf8_decode(p + w0, rem - (uint32_t)w0, &cp1);
+        if (classify_cp(cp1) == CLS_PUNCT) {
+            uint32_t n = (uint32_t)w0;
+            while (n < rem) {
+                uint32_t cp; int w = utf8_decode(p + n, rem - n, &cp);
+                if (classify_cp(cp) != CLS_PUNCT) break;
+                n += (uint32_t)w;
+            }
+            while (n < rem && (p[n] == '\r' || p[n] == '\n')) n++;
+            return n;
+        }
+    }
+    /* whitespace alternatives:
+         alt5 \s*[\r\n]+ : run truncated just after its last \r or \n
+         alt6 \s+(?!\S)  : whole run at end of input; else run minus
+                           its last char (backtrack so the next char
+                           is not \S)
+         alt7 \s+        : single-char run followed by non-space */
     {
-        uint32_t n = 0, last_w = 0;
+        uint32_t n = 0, last_w = 0, after_crlf = 0;
+        bool has_crlf = false;
         while (n < rem) {
             uint32_t cp; int w = utf8_decode(p + n, rem - n, &cp);
             if (classify_cp(cp) != CLS_SPACE) break;
             last_w = (uint32_t)w;
             n += (uint32_t)w;
+            if (cp == '\r' || cp == '\n') { has_crlf = true; after_crlf = n; }
         }
+        if (has_crlf) return after_crlf;
         if (n < rem && n > last_w) n -= last_w;
         return n ? n : (uint32_t)w0;
     }
@@ -431,6 +463,8 @@ int bood_tokenize(bood_model_t *m, const char *text, bool add_bos,
         }
         uint32_t clen = pretoken_len(text + i, total - i);
         if (clen == 0) clen = 1;
+        if (getenv("BOOD_DEBUG_PRETOK")) /* test/debug hook (like BOOD_DUMP_LOGITS) */
+            fprintf(stderr, "PRETOK %u %u\n", i, clen);
         bpe_encode_chunk(m, st, text + i, clen, out, out_n, &cap);
         i += clen;
     }

@@ -105,11 +105,12 @@ curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 
 - **K-quant kernels are v1**: Q4_K has a full integer-dot kernel
   (AVX2/VNNI, decode ≈ Q4_0 on same-size synthetic models); Q5_K/Q6_K
-  extract values then use AVX2 dots (~70–80% of Q4_0 speed synthetic);
-  Q2_K/Q3_K use the scalar dequantizing matvec. IQ-quants are not
+  extract values (SIMD extraction) then use AVX2 dots (~70–80% of
+  Q4_0 speed synthetic); Q2_K/Q3_K use the scalar dequantizing
+  matvec. Q4_1/Q5_0/Q5_1 have integer kernels too. IQ-quants are not
   supported (loader errors clearly).
-- **Prefill is batched for Q4_0/Q8_0/Q4_K/Q5_K/Q6_K** (32-token matmat
-  chunks, ~1.9× measured on Q4_0); F32/F16/Q4_1/Q5_0/Q5_1/Q2_K/Q3_K
+- **Prefill is batched for Q8_0/Q4_0/Q4_1/Q5_0/Q5_1/Q4_K/Q5_K/Q6_K**
+  (32-token matmat chunks, ~1.9× measured on Q4_0); F32/F16/Q2_K/Q3_K
   fall back to per-token matvecs inside `bood_matmat`. Still well
   short of llama.cpp's pp128 — token-vectorized matmat kernels are
   future work.
@@ -118,9 +119,12 @@ curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
   and multi-turn chat work, but there is no per-session KV reuse —
   each request re-evaluates its prompt (clients resend history, so
   this is just a speed cost on long histories).
-- **Pre-tokenizer is an approximation** of the Qwen2/GPT-4 regex:
-  token boundaries can differ on exotic inputs (token ids are still
-  valid model tokens).
+- **Pre-tokenizer matches the Qwen2/GPT-4 regex** (all alternatives,
+  verified chunk-for-chunk against a reference implementation;
+  `BOOD_DEBUG_PRETOK=1` prints the splits). Remaining approximation:
+  Unicode `\p{L}`/`\p{N}` categories (non-ASCII digits/punctuation
+  classify as letters), so exotic scripts may split differently —
+  token ids are still valid model tokens.
 - **No GPU yet**: CPU backend ships; CUDA/Vulkan designs + reference
   kernels are in [`gpu/`](gpu/README.md), blocked on hardware.
 - **Blood wrapper is a skeleton** (adaptation to your Blood version's
