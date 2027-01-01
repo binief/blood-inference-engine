@@ -20,6 +20,7 @@
 enum {
     BOOD_GGML_F32  = 0,
     BOOD_GGML_F16  = 1,
+    BOOD_GGML_BF16 = 30,
     BOOD_GGML_Q4_0 = 2,
     BOOD_GGML_Q4_1 = 3,
     BOOD_GGML_Q5_0 = 6,

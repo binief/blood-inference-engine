@@ -15,12 +15,13 @@ import iq_tables as _iq  # noqa: E402  (ggml grid/codebook tables)
 
 GGML_Q4_0, GGML_Q4_1, GGML_Q5_0, GGML_Q5_1, GGML_Q8_0 = 2, 3, 6, 7, 8
 GGML_F16, GGML_F32 = 1, 0
+GGML_BF16 = 30
 GGML_Q2_K, GGML_Q3_K, GGML_Q4_K, GGML_Q5_K, GGML_Q6_K = 10, 11, 12, 13, 14
 GGML_IQ2_XXS, GGML_IQ2_XS, GGML_IQ3_XXS, GGML_IQ1_S = 16, 17, 18, 19
 GGML_IQ4_NL, GGML_IQ3_S, GGML_IQ2_S, GGML_IQ4_XS, GGML_IQ1_M = 20, 21, 22, 23, 29
 GGML_IQ2_K, GGML_IQ3_K, GGML_IQ4_K, GGML_IQ5_K, GGML_IQ6_K = 137, 138, 139, 140, 141
 GGML_TQK6, GGML_TQK7, GGML_TQ2_T, GGML_TQP5, GGML_TQP6, GGML_TQP7 = 162, 163, 164, 165, 166, 167
-_TYPE_SIZE = {GGML_F32: (1, 4), GGML_F16: (1, 2), 2: (32, 18), 3: (32, 20),
+_TYPE_SIZE = {GGML_F32: (1, 4), GGML_F16: (1, 2), GGML_BF16: (1, 2), 2: (32, 18), 3: (32, 20),
               6: (32, 22), 7: (32, 24), 8: (32, 34),
               GGML_Q2_K: (256, 84), GGML_Q3_K: (256, 110),
               GGML_Q4_K: (256, 144), GGML_Q5_K: (256, 176),
@@ -151,6 +152,9 @@ class GGUF:
                 return np.frombuffer(raw, dtype="<f4").astype(np.float32)
             if tp == GGML_F16:
                 return np.frombuffer(raw, dtype="<f2").astype(np.float32)
+            if tp == GGML_BF16:
+                u = np.frombuffer(raw, dtype="<u2").astype(np.uint32) << 16
+                return u.view("<f4").astype(np.float32)
             raise ValueError(f"quantized 1D tensor {name}")
         rows = dims[1] * (dims[2] if len(dims) == 3 else 1)
         out = self._dequant_flat(raw, rows, dims[0], tp, name)
@@ -163,6 +167,9 @@ class GGUF:
             return np.frombuffer(raw, dtype="<f4").reshape(rows, cols).astype(np.float32)
         if tp == GGML_F16:
             return np.frombuffer(raw, dtype="<f2").reshape(rows, cols).astype(np.float32)
+        if tp == GGML_BF16:
+            u = np.frombuffer(raw, dtype="<u2").astype(np.uint32) << 16
+            return u.view("<f4").reshape(rows, cols).astype(np.float32)
         nb = cols // 32
         if tp == GGML_Q8_0:
             arr = np.frombuffer(raw, dtype=np.uint8).reshape(rows, nb, 34)

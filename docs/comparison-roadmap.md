@@ -470,6 +470,37 @@ Remaining gates unchanged: pp768 ≥282.75, decode@4k within 15% of
 @256, speculation ≥1.5× on owner corpora; GPU/Blood-FFI/Phase-5
 still blocked on owner hardware.
 
+## Status addendum 3 (axm.cpp as third reference)
+
+Surveyed `hackoilll000/axm.cpp` (Apache-2.0; AXM-LANG sources over a
+C FFI kernel library, ~3.3k lines) alongside llama.cpp/ik_llama.
+Formulations referenced only — blood implementations are written
+independently. Mappings to blood's pending items:
+
+- **Q2_K/Q3_K VNNI kernels** (`dot_q2_K_vnni`/`dot_q3_K_vnni`):
+  Q8_K activations (per-16 sub-block sums) + `dpbusd` over seg
+  pairs, with the Q3_K hm-flag folded into the unsigned operand
+  (`q3 | (hm?0:4)`, correction −4·bsum). A candidate formulation
+  for blood's remaining Q2_K/Q3_K batched prefill GEMM (today:
+  panel GEMM with float dequant). Note AXM's batched GEMM still
+  re-dots per token; blood's panel amortizes dequant instead.
+- **True batched server**: AXM steps up to 64 sequences in one
+  `batch_forward_step` over a paged KV pool (16-token pages,
+  copy-on-write prefix sharing, XXH64 prefix cache in RAM+SSD,
+  f16/q8_0/**fp8-E4M3** KV types, tiled flash attention). This is
+  the reference design for blood's deferred true-batching item
+  (blood currently token-interleaves sequential eval) and adds
+  FP8 KV as a possible future mode next to Q8/Q4 KV.
+- **Speculation**: AXM keeps independent draft/target paged KVs
+  with `kv_rollback_seq_to` + Leviathan/Chen rejection sampling
+  (probabilistic, temp>0). Blood's draft path is greedy-only with
+  KV resync by re-feeding history; rollback is the upgrade path
+  if sampling-based speculation is wanted.
+- **BF16 (type 30)** was in AXM's supported list but missing in
+  blood (sizes were wired, everything else rejected it). Now
+  implemented: enum, supported, scalar dequant (`bits<<16`), AVX2
+  widening matvec; Python mirror + fixture. Reference PASS.
+
 ## Appendix A — Verified vs hypothesis ledger
 
 | Claim | Grade | Basis |

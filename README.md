@@ -73,7 +73,7 @@ curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 ## Features
 
 - **GGUF loader** (v2/v3): metadata, tensor directory, `mmap` zero-copy
-  weights; types **F32, F16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K,
+  weights; types **F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K,
   Q4_K, Q5_K, Q6_K**, plus IQ quants **IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS,
   IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, IQ2_K, IQ3_K, IQ4_K, IQ5_K,
   IQ6_K** and Agention trellis quants **TQK6, TQK7, TQ2_T, TQP5, TQP6,

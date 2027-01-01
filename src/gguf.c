@@ -402,7 +402,7 @@ int bood_model_load(const char *path, bood_model_t **out,
     /* every weight we will actually read must be a supported type */
     const bood_tensor_t *out_w = m->output ? m->output : m->tok_embd;
     if (!bood_ggml_supported(out_w->type)) {
-        FAIL("unsupported tensor type %u for '%s' (supported: F32/F16, "
+        FAIL("unsupported tensor type %u for '%s' (supported: F32/F16/BF16, "
              "Q4_0/Q4_1/Q5_0/Q5_1/Q8_0, Q2_K..Q6_K, IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S/IQ4_NL/IQ4_XS/IQ2_K..IQ6_K/TQK6/TQK7/TQ2_T/TQP5..7)", out_w->type, out_w->name);
     }
     for (uint32_t i = 0; i < m->n_layer; i++) {
@@ -416,7 +416,7 @@ int bood_model_load(const char *path, bood_model_t **out,
         for (size_t j = 0; j < sizeof(ws)/sizeof(ws[0]); j++) {
             if (!ws[j]) continue;
             if (!bood_ggml_supported(ws[j]->type)) {
-                FAIL("unsupported tensor type %u for '%s' (supported: F32/F16, "
+                FAIL("unsupported tensor type %u for '%s' (supported: F32/F16/BF16, "
                      "Q4_0/Q4_1/Q5_0/Q5_1/Q8_0, Q2_K..Q6_K, IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S/IQ4_NL/IQ4_XS/IQ2_K..IQ6_K/TQK6/TQK7/TQ2_T/TQP5..7)", ws[j]->type, ws[j]->name);
             }
         }
