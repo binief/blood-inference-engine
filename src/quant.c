@@ -2355,6 +2355,10 @@ static void matvec_q4_0_grouped(const bood_tensor_t *w, const float *x, float *y
         for (int r = 0; r < BOOD_GROUP; r++) { acc[r] = _mm256_setzero_ps(); corr[r] = 0.0f; }
         int64_t b = 0;
         for (; b + 8 <= nb; b += 8) {
+            if (b + 16 <= nb) { /* stream next batch's weights in early */
+                const uint8_t *pn = wg + (size_t)(b + 8) * BOOD_GROUP * 18;
+                for (int pi = 0; pi < 9; pi++) __builtin_prefetch(pn + pi * 64, 0, 3);
+            }
             float scs[BOOD_GROUP][8];
             for (int i = 0; i < 8; i++) {
                 int64_t bb = b + i;
@@ -2416,6 +2420,10 @@ static void matvec_q8_0_grouped(const bood_tensor_t *w, const float *x, float *y
         for (int r = 0; r < BOOD_GROUP; r++) { acc[r] = _mm256_setzero_ps(); corr[r] = 0.0f; }
         int64_t b = 0;
         for (; b + 8 <= nb; b += 8) {
+            if (b + 16 <= nb) {
+                const uint8_t *pn = wg + (size_t)(b + 8) * BOOD_GROUP * 34;
+                for (int pi = 0; pi < 17; pi++) __builtin_prefetch(pn + pi * 64, 0, 3);
+            }
             float scs[BOOD_GROUP][8];
             for (int i = 0; i < 8; i++) {
                 int64_t bb = b + i;
