@@ -4,8 +4,9 @@
  *   POST /v1/completions         -> {prompt, max_tokens, temperature...}
  *   POST /v1/chat/completions    -> {messages:[...], max_tokens...}
  *
- * v1 limitations (see README roadmap): one generation at a time
- * (requests queue on the accept loop — no continuous batching yet).
+ * Continuous batching: requests are served concurrently by a
+ * token-interleaved scheduler over a small session pool (see the
+ * scheduler section below); prefill still blocks the loop.
  * stream=true is supported as SSE (text/event-stream chunks, proper
  * UTF-8-safe deltas, [DONE] terminator). Chat prompts are built from
  * the full message history as ChatML.
@@ -20,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <poll.h>
 #include <unistd.h>
 
 static int send_all_rc(int fd, const char *buf, size_t len) {
@@ -272,61 +274,6 @@ static char *build_chat_prompt(const char *body) {
     return out;
 }
 
-/* Per-token text sink: called with each newly decoded byte delta
-   during generation. Return nonzero to abort generation early
-   (e.g. streaming client disconnected). */
-typedef int (*gen_token_sink_fn)(void *ctx, const char *bytes, size_t len);
-
-/* Generate completion text; returns malloc'ed string, sets token counts.
-   *hit_length (may be NULL) is set when generation stopped because
-   max_tokens was reached rather than EOS. */
-static char *generate_text_sink(bood_session_t *sess, bood_model_t *m,
-                                const char *prompt, int max_tokens,
-                                const bood_sample_params_t *sp_in,
-                                gen_token_sink_fn sink, void *sink_ctx,
-                                int32_t *out_prompt_tokens,
-                                int32_t *out_completion_tokens,
-                                bool *hit_length) {
-    int32_t *ptoks = NULL; uint32_t nptoks = 0;
-    if (bood_tokenize(m, prompt, false, &ptoks, &nptoks) != 0) return NULL;
-    *out_prompt_tokens = (int32_t)nptoks;
-    if (nptoks + (uint32_t)max_tokens > sess->n_ctx) {
-        max_tokens = (int)(sess->n_ctx > nptoks ? sess->n_ctx - nptoks : 0);
-    }
-    bood_sample_params_t sp = *sp_in;
-    uint64_t rng = 0x5eed1234ULL;
-    int32_t *history = (int32_t *)malloc((nptoks + (uint32_t)max_tokens + 16) * sizeof(int32_t));
-    memcpy(history, ptoks, nptoks * sizeof(int32_t));
-    uint32_t hist_n = nptoks;
-    const float *logits = NULL;
-    if (nptoks > 0 &&
-        bood_eval_prompt(sess, ptoks, nptoks, 0, &logits) != 0) {
-        free(ptoks); free(history); return NULL;
-    }
-    char *out = NULL; uint32_t out_len = 0, out_cap = 0;
-    int32_t done = 0;
-    bool eos_break = false;
-    for (int n = 0; n < max_tokens; n++) {
-        if (!logits) break;
-        int32_t tok = (int32_t)bood_sample(logits, m->vocab_size, &sp, history, hist_n, &rng);
-        if (tok == m->eos_id) { eos_break = true; break; }
-        size_t prev_len = out_len;
-        if (bood_token_bytes(m, tok, true, &out, &out_len, &out_cap) != 0) break;
-        history[hist_n++] = tok;
-        done++;
-        if (sink && out_len > prev_len &&
-            sink(sink_ctx, out + prev_len, (size_t)(out_len - prev_len)) != 0)
-            break; /* sink asked to stop (e.g. client disconnected) */
-        if (n + 1 >= max_tokens) break;
-        if (bood_eval_token(sess, tok, nptoks + (uint32_t)n, &logits) != 0) break;
-    }
-    if (hit_length) *hit_length = !eos_break && done >= max_tokens;
-    *out_completion_tokens = done;
-    free(ptoks); free(history);
-    if (!out) { out = (char *)malloc(1); out[0] = '\0'; }
-    return out;
-}
-
 /* --- SSE streaming (stream=true) ------------------------------------
    Headers + role chunk are sent lazily on the first token, so a
    prefill failure can still be answered with a plain JSON error.
@@ -446,24 +393,312 @@ static int stream_finish(stream_ctx_t *s, const char *finish_reason) {
     return rc;
 }
 
+/* --- continuous batching: token-interleaved scheduler -----------------
+   Requests are accepted concurrently (poll-driven). Each in-flight
+   request owns a session from a small pool; the scheduler advances
+   every generating request by one token per round, so a new request
+   gets its prefill and starts streaming without waiting for earlier
+   generations to finish. Prefill still blocks the loop (chunked
+   prefill is future work) and evaluations run sequentially on the
+   shared OpenMP pool, so aggregate token throughput is unchanged —
+   this buys latency/fairness under concurrent clients, not FLOPs.
+   The pool is capped so total KV-cache memory stays bounded
+   (~1 GiB across sessions, 1..4 sessions). */
+#define BOOD_MAX_CLIENTS 16
+#define BOOD_MAX_REQ (1u << 20)
+
+typedef enum { CL_FREE, CL_READ, CL_QUEUED, CL_GEN } cl_state_t;
+
+typedef struct {
+    int fd;
+    cl_state_t state;
+    /* inbound request accumulation (CL_READ) */
+    char *req;
+    size_t len;
+    long content_length;
+    bool headers_done;
+    /* parsed job (CL_QUEUED/CL_GEN) */
+    char *prompt;
+    bool is_chat, stream;
+    bood_sample_params_t sp;
+    int max_tokens;
+    /* generation state (CL_GEN) */
+    bood_session_t *sess;
+    int32_t *ptoks;
+    uint32_t nptoks;
+    int32_t *history;
+    uint32_t hist_n;
+    uint64_t rng;
+    const float *logits;
+    uint32_t eval_pos; /* position for the next bood_eval_token */
+    int32_t done;      /* completion tokens produced so far */
+    char *out;         /* non-stream text accumulation */
+    uint32_t out_len, out_cap;
+    stream_ctx_t sctx; /* streaming state (fd/model borrowed) */
+} client_t;
+
+typedef struct {
+    bood_model_t *m;
+    uint32_t n_ctx; /* effective (clamped) ctx */
+    int n_threads, rope_mode;
+    char model_name[128];
+    bood_sample_params_t gen_defaults;
+    int32_t default_max_tokens;
+    bood_session_t *pool[4];
+    bool pool_busy[4];
+    int n_pool, max_pool;
+    client_t clients[BOOD_MAX_CLIENTS];
+} server_t;
+
+static void client_close(server_t *S, client_t *c) {
+    if (c->sess) {
+        for (int i = 0; i < S->n_pool; i++)
+            if (S->pool[i] == c->sess) S->pool_busy[i] = false;
+    }
+    if (c->fd >= 0) close(c->fd);
+    free(c->req); free(c->prompt); free(c->ptoks); free(c->history);
+    free(c->out); free(c->sctx.pend);
+    memset(c, 0, sizeof *c);
+    c->fd = -1;
+    c->state = CL_FREE;
+}
+
+static bood_session_t *pool_acquire(server_t *S) {
+    for (int i = 0; i < S->n_pool; i++)
+        if (!S->pool_busy[i]) { S->pool_busy[i] = true; return S->pool[i]; }
+    if (S->n_pool < S->max_pool) {
+        char err[256];
+        bood_session_t *s = bood_session_new(S->m, S->n_ctx, S->n_threads,
+                                             S->rope_mode, err, sizeof err);
+        if (!s) { fprintf(stderr, "[bood] session alloc failed: %s\n", err); return NULL; }
+        int i = S->n_pool++;
+        S->pool[i] = s;
+        S->pool_busy[i] = true;
+        return s;
+    }
+    return NULL; /* pool exhausted: caller stays queued */
+}
+
+/* Final response (streaming finish chunk or the full JSON body),
+   then release the client slot and its session. */
+static void client_finish(server_t *S, client_t *c, const char *finish_reason) {
+    fprintf(stderr, "[bood] %s prompt=%d completion=%d%s\n",
+            c->is_chat ? "chat" : "completion", (int)c->nptoks, (int)c->done,
+            c->stream ? " (stream)" : "");
+    if (c->stream) {
+        stream_finish(&c->sctx, finish_reason);
+    } else {
+        const char *text = c->out ? c->out : "";
+        char *esc = (char *)malloc(strlen(text) * 6 + 16);
+        size_t esc_len = json_escape_into(text, strlen(text), esc, strlen(text) * 6 + 16);
+        char *resp = (char *)malloc(esc_len + strlen(text) + 2048);
+        if (c->is_chat) {
+            snprintf(resp, esc_len + strlen(text) + 2048,
+                "{\"id\":\"chatcmpl-bood\",\"object\":\"chat.completion\",\"created\":0,"
+                "\"model\":\"%s\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\","
+                "\"content\":\"%s\"},\"finish_reason\":\"%s\"}],"
+                "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}}",
+                S->model_name, esc, finish_reason,
+                (int)c->nptoks, (int)c->done, (int)c->nptoks + (int)c->done);
+        } else {
+            snprintf(resp, esc_len + strlen(text) + 2048,
+                "{\"id\":\"cmpl-bood\",\"object\":\"text_completion\",\"created\":0,"
+                "\"model\":\"%s\",\"choices\":[{\"index\":0,\"text\":\"%s\","
+                "\"finish_reason\":\"%s\"}],"
+                "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}}",
+                S->model_name, esc, finish_reason,
+                (int)c->nptoks, (int)c->done, (int)c->nptoks + (int)c->done);
+        }
+        respond_json(c->fd, 200, resp);
+        free(esc); free(resp);
+    }
+    client_close(S, c);
+}
+
+/* CL_QUEUED -> CL_GEN: take a pool session, tokenize, prefill.
+   On failure the client gets the same 500 the old single-flight
+   server sent (streaming headers are sent lazily, so none have
+   gone out yet) and is closed. */
+static void client_try_start(server_t *S, client_t *c) {
+    c->sess = pool_acquire(S);
+    if (!c->sess) return; /* stay queued until a session frees */
+    uint32_t nptoks = 0;
+    if (bood_tokenize(S->m, c->prompt, false, &c->ptoks, &nptoks) != 0) {
+        respond_error(c->fd, 500, "generation failed (tokenizer or ctx?)");
+        client_close(S, c);
+        return;
+    }
+    c->nptoks = nptoks;
+    if (nptoks + (uint32_t)c->max_tokens > c->sess->n_ctx)
+        c->max_tokens = c->sess->n_ctx > nptoks ? (int)(c->sess->n_ctx - nptoks) : 0;
+    c->history = (int32_t *)malloc((nptoks + (uint32_t)c->max_tokens + 16) * sizeof(int32_t));
+    memcpy(c->history, c->ptoks, nptoks * sizeof(int32_t));
+    c->hist_n = nptoks;
+    c->rng = 0x5eed1234ULL;
+    c->logits = NULL;
+    if (nptoks > 0 && bood_eval_prompt(c->sess, c->ptoks, nptoks, 0, &c->logits) != 0) {
+        respond_error(c->fd, 500, "generation failed (tokenizer or ctx?)");
+        client_close(S, c);
+        return;
+    }
+    c->eval_pos = nptoks;
+    c->done = 0;
+    c->state = CL_GEN;
+}
+
+/* Advance one generating client by one token (mirrors the old
+   generate_text_sink loop body, one iteration per scheduler round). */
+static void client_gen_step(server_t *S, client_t *c) {
+    if (!c->logits || c->done >= c->max_tokens) {
+        client_finish(S, c, c->done >= c->max_tokens ? "length" : "stop");
+        return;
+    }
+    int32_t tok = (int32_t)bood_sample(c->logits, S->m->vocab_size, &c->sp,
+                                       c->history, c->hist_n, &c->rng);
+    if (tok == S->m->eos_id) { client_finish(S, c, "stop"); return; }
+    size_t prev_len = c->out_len;
+    if (bood_token_bytes(S->m, tok, true, &c->out, &c->out_len, &c->out_cap) != 0) {
+        client_finish(S, c, "stop");
+        return;
+    }
+    c->history[c->hist_n++] = tok;
+    c->done++;
+    if (c->stream && c->out_len > prev_len &&
+        stream_on_token(&c->sctx, c->out + prev_len, c->out_len - prev_len) != 0) {
+        client_finish(S, c, "stop"); /* client gone; finish sends are best-effort */
+        return;
+    }
+    if (c->done >= c->max_tokens) { client_finish(S, c, "length"); return; }
+    if (bood_eval_token(c->sess, tok, c->eval_pos, &c->logits) != 0) {
+        client_finish(S, c, "stop");
+        return;
+    }
+    c->eval_pos++;
+}
+
+/* Request bytes complete (or too large): route + parse. Health and
+   errors answer immediately; generations become CL_QUEUED. */
+static void client_parse(server_t *S, client_t *c) {
+    char method[16] = {0}, path[256] = {0};
+    sscanf(c->req, "%15s %255s", method, path);
+    const char *body_end = strstr(c->req, "\r\n\r\n");
+    const char *body = body_end ? body_end + 4 : c->req + c->len;
+
+    if (!strcmp(method, "GET") && !strcmp(path, "/health")) {
+        char resp[512];
+        snprintf(resp, sizeof resp,
+                 "{\"status\":\"ok\",\"model\":\"%s\",\"arch\":\"%s\",\"ctx\":%u}",
+                 S->model_name, S->m->arch, S->n_ctx);
+        respond_json(c->fd, 200, resp);
+        client_close(S, c);
+        return;
+    }
+    if (strcmp(method, "POST") ||
+        (strcmp(path, "/v1/chat/completions") && strcmp(path, "/v1/completions"))) {
+        respond_error(c->fd, 404, "not found: try GET /health, POST /v1/completions or /v1/chat/completions");
+        client_close(S, c);
+        return;
+    }
+    bool is_chat = !strcmp(path, "/v1/chat/completions");
+    double dv;
+    int max_tokens = S->default_max_tokens;
+    if (json_number_field(body, "max_tokens", &dv)) max_tokens = (int)dv;
+    if (max_tokens <= 0) max_tokens = 128;
+    if (max_tokens > 4096) max_tokens = 4096;
+    bood_sample_params_t sp = S->gen_defaults;
+    if (json_number_field(body, "temperature", &dv)) sp.temp = (float)dv;
+    if (json_number_field(body, "top_p", &dv)) sp.top_p = (float)dv;
+    if (json_number_field(body, "top_k", &dv)) sp.top_k = (int)dv;
+
+    char *prompt = NULL;
+    if (is_chat) {
+        prompt = build_chat_prompt(body);
+    } else {
+        prompt = json_string_field(body, "prompt", NULL);
+        if (!prompt) { /* some clients send an array of strings: take first */
+            const char *arr = strchr(body, '[');
+            if (arr) prompt = json_string_field(arr, "prompt", NULL);
+        }
+    }
+    if (!prompt) {
+        respond_error(c->fd, 400, is_chat ? "missing messages[].content" : "missing prompt");
+        client_close(S, c);
+        return;
+    }
+    c->prompt = prompt;
+    c->is_chat = is_chat;
+    c->sp = sp;
+    c->max_tokens = max_tokens;
+    c->stream = json_bool_field_true(body, "stream");
+    if (c->stream) {
+        int nd = 1; /* flush every SSE chunk promptly */
+        setsockopt(c->fd, IPPROTO_TCP, TCP_NODELAY, &nd, sizeof nd);
+        memset(&c->sctx, 0, sizeof c->sctx);
+        c->sctx.fd = c->fd;
+        c->sctx.model = S->model_name;
+        c->sctx.is_chat = is_chat;
+    }
+    c->state = CL_QUEUED;
+    free(c->req); /* parsed; release the 1 MiB buffer while queued */
+    c->req = NULL;
+    c->len = 0;
+}
+
+/* Accumulate request bytes until headers + Content-Length body are
+   complete, then parse. Called when poll reports the fd readable. */
+static void client_read_step(server_t *S, client_t *c) {
+    if (c->len >= BOOD_MAX_REQ) { client_parse(S, c); return; }
+    ssize_t n = recv(c->fd, c->req + c->len, BOOD_MAX_REQ - c->len, 0);
+    if (n <= 0) { client_close(S, c); return; }
+    c->len += (size_t)n;
+    c->req[c->len] = '\0';
+    if (!c->headers_done) {
+        const char *he = strstr(c->req, "\r\n\r\n");
+        if (!he) {
+            if (c->len >= BOOD_MAX_REQ) client_parse(S, c);
+            return;
+        }
+        c->headers_done = true;
+        const char *clp = strstr(c->req, "Content-Length:");
+        if (!clp) clp = strstr(c->req, "content-length:");
+        if (clp) c->content_length = strtol(clp + 15, NULL, 10);
+    }
+    const char *he = strstr(c->req, "\r\n\r\n");
+    size_t have_body = he ? c->len - (size_t)(he + 4 - c->req) : 0;
+    if ((long)have_body >= c->content_length || c->len >= BOOD_MAX_REQ)
+        client_parse(S, c);
+}
+
 int bood_server_run(bood_model_t *m, const char *host, int port,
                     uint32_t n_ctx, int n_threads, int rope_mode,
                     const bood_sample_params_t *gen_defaults,
                     int32_t default_max_tokens) {
     signal(SIGPIPE, SIG_IGN);
-    char err[256];
-    bood_session_t *sess = bood_session_new(m, n_ctx, n_threads, rope_mode, err, sizeof err);
-    if (!sess) { fprintf(stderr, "[bood] %s\n", err); return 1; }
-
-    char model_name[128] = "bood-model";
+    server_t *S = (server_t *)calloc(1, sizeof *S);
+    if (!S) return 1;
+    S->m = m;
+    S->n_ctx = n_ctx;
+    if (S->n_ctx == 0 || S->n_ctx > m->n_ctx) S->n_ctx = m->n_ctx;
+    S->n_threads = n_threads;
+    S->rope_mode = rope_mode;
+    S->gen_defaults = *gen_defaults;
+    S->default_max_tokens = default_max_tokens;
+    strcpy(S->model_name, "bood-model");
     { const char *p; uint32_t l;
       if (bood_kv_str(m, "general.name", &p, &l)) {
-          if (l > sizeof model_name - 1) l = sizeof model_name - 1;
-          memcpy(model_name, p, l); model_name[l] = '\0';
+          if (l > sizeof S->model_name - 1) l = sizeof S->model_name - 1;
+          memcpy(S->model_name, p, l); S->model_name[l] = '\0';
       } }
+    {
+        size_t kv_bytes = (size_t)m->n_layer * S->n_ctx *
+                          (size_t)(m->n_head_kv * m->head_dim) * 2 * sizeof(float);
+        int mp = kv_bytes ? (int)((1024ull << 20) / kv_bytes) : 4;
+        S->max_pool = mp < 1 ? 1 : mp > 4 ? 4 : mp;
+    }
+    for (int i = 0; i < BOOD_MAX_CLIENTS; i++) S->clients[i].fd = -1;
 
     int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) { perror("socket"); return 1; }
+    if (fd < 0) { perror("socket"); free(S); return 1; }
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     struct sockaddr_in addr;
@@ -472,149 +707,65 @@ int bood_server_run(bood_model_t *m, const char *host, int port,
     addr.sin_port = htons((uint16_t)port);
     if (inet_pton(AF_INET, host, &addr.sin_addr) != 1) {
         fprintf(stderr, "[bood] bad --host '%s' (IPv4 expected)\n", host);
+        close(fd); free(S);
         return 1;
     }
-    if (bind(fd, (struct sockaddr *)&addr, sizeof addr) != 0) { perror("bind"); return 1; }
-    if (listen(fd, 16) != 0) { perror("listen"); return 1; }
-    fprintf(stderr, "[bood] serving '%s' on http://%s:%d (Ctrl-C to stop)\n",
-            model_name, host, port);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof addr) != 0) { perror("bind"); close(fd); free(S); return 1; }
+    if (listen(fd, 64) != 0) { perror("listen"); close(fd); free(S); return 1; }
+    fprintf(stderr, "[bood] serving '%s' on http://%s:%d (%d session(s), Ctrl-C to stop)\n",
+            S->model_name, host, port, S->max_pool);
     fflush(stderr);
 
-    const size_t MAX_REQ = 1u << 20;
     while (1) {
-        int c = accept(fd, NULL, NULL);
-        if (c < 0) continue;
-        char *req = (char *)calloc(MAX_REQ + 1, 1);
-        size_t len = 0;
-        /* read headers + body (Content-Length) */
-        long content_length = 0;
-        bool headers_done = false;
-        while (len < MAX_REQ) {
-            ssize_t n = recv(c, req + len, MAX_REQ - len, 0);
-            if (n <= 0) break;
-            len += (size_t)n;
-            req[len] = '\0';
-            if (!headers_done) {
-                const char *he = strstr(req, "\r\n\r\n");
-                if (he) {
-                    headers_done = true;
-                    const char *clp = strstr(req, "Content-Length:");
-                    if (!clp) clp = strstr(req, "content-length:");
-                    if (clp) content_length = strtol(clp + 15, NULL, 10);
-                }
-            }
-            if (headers_done) {
-                const char *he = strstr(req, "\r\n\r\n");
-                size_t have_body = len - (size_t)(he + 4 - req);
-                if ((long)have_body >= content_length) break;
+        /* scheduler: start queued jobs (prefill), then one token
+           per generating client */
+        for (int i = 0; i < BOOD_MAX_CLIENTS; i++) {
+            client_t *c = &S->clients[i];
+            if (c->state == CL_QUEUED) client_try_start(S, c);
+        }
+        for (int i = 0; i < BOOD_MAX_CLIENTS; i++) {
+            client_t *c = &S->clients[i];
+            if (c->state == CL_GEN) client_gen_step(S, c);
+        }
+        bool cpu_work = false, free_slot = false;
+        for (int i = 0; i < BOOD_MAX_CLIENTS; i++) {
+            cl_state_t st = S->clients[i].state;
+            if (st == CL_FREE) free_slot = true;
+            else if (st == CL_GEN) cpu_work = true;
+        }
+        struct pollfd pfds[BOOD_MAX_CLIENTS + 1];
+        client_t *owners[BOOD_MAX_CLIENTS + 1];
+        int nf = 0;
+        owners[nf] = NULL;
+        if (free_slot) { pfds[nf].fd = fd; pfds[nf].events = POLLIN; pfds[nf].revents = 0; nf++; }
+        for (int i = 0; i < BOOD_MAX_CLIENTS; i++) {
+            client_t *c = &S->clients[i];
+            if (c->state == CL_READ) {
+                owners[nf] = c;
+                pfds[nf].fd = c->fd; pfds[nf].events = POLLIN; pfds[nf].revents = 0;
+                nf++;
             }
         }
-        if (len == 0) { free(req); close(c); continue; }
-        req[len] = '\0';
-        char method[16] = {0}, path[256] = {0};
-        sscanf(req, "%15s %255s", method, path);
-        const char *body = strstr(req, "\r\n\r\n");
-        body = body ? body + 4 : req + len;
-
-        if (!strcmp(method, "GET") && !strcmp(path, "/health")) {
-            char resp[512];
-            snprintf(resp, sizeof resp,
-                     "{\"status\":\"ok\",\"model\":\"%s\",\"arch\":\"%s\",\"ctx\":%u}",
-                     model_name, m->arch, sess->n_ctx);
-            respond_json(c, 200, resp);
-        } else if (!strcmp(method, "POST") &&
-                   (!strcmp(path, "/v1/chat/completions") || !strcmp(path, "/v1/completions"))) {
-            bool is_chat = !strcmp(path, "/v1/chat/completions");
-            double dv;
-            int max_tokens = default_max_tokens;
-            if (json_number_field(body, "max_tokens", &dv)) max_tokens = (int)dv;
-            if (max_tokens <= 0) max_tokens = 128;
-            if (max_tokens > 4096) max_tokens = 4096;
-            bood_sample_params_t sp = *gen_defaults;
-            if (json_number_field(body, "temperature", &dv)) sp.temp = (float)dv;
-            if (json_number_field(body, "top_p", &dv)) sp.top_p = (float)dv;
-            if (json_number_field(body, "top_k", &dv)) sp.top_k = (int)dv;
-
-            char *prompt = NULL;
-            if (is_chat) {
-                prompt = build_chat_prompt(body);
-            } else {
-                prompt = json_string_field(body, "prompt", NULL);
-                if (!prompt) { /* some clients send an array of strings: take first */
-                    const char *arr = strchr(body, '[');
-                    if (arr) prompt = json_string_field(arr, "prompt", NULL);
+        int r = poll(pfds, nf, cpu_work ? 0 : -1);
+        if (r <= 0) continue;
+        for (int i = 0; i < nf; i++) {
+            if (!(pfds[i].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+            if (!owners[i]) { /* listener */
+                int cfd = accept(fd, NULL, NULL);
+                if (cfd < 0) continue;
+                for (int j = 0; j < BOOD_MAX_CLIENTS; j++) {
+                    client_t *c = &S->clients[j];
+                    if (c->state != CL_FREE) continue;
+                    memset(c, 0, sizeof *c);
+                    c->fd = cfd;
+                    c->state = CL_READ;
+                    c->req = (char *)calloc(BOOD_MAX_REQ + 1, 1);
+                    if (!c->req) { close(cfd); memset(c, 0, sizeof *c); c->fd = -1; }
+                    break;
                 }
-            }
-            if (!prompt) {
-                respond_error(c, 400, is_chat ? "missing messages[].content"
-                                              : "missing prompt");
-                free(prompt);
-                close(c); free(req);
                 continue;
             }
-            bool stream = json_bool_field_true(body, "stream");
-            int32_t npt = 0, nct = 0;
-            bool hit_length = false;
-            char *text = NULL;
-            stream_ctx_t sctx;
-            memset(&sctx, 0, sizeof sctx);
-            if (stream) {
-                int nd = 1; /* flush every SSE chunk promptly */
-                setsockopt(c, IPPROTO_TCP, TCP_NODELAY, &nd, sizeof nd);
-                sctx.fd = c; sctx.model = model_name; sctx.is_chat = is_chat;
-                text = generate_text_sink(sess, m, prompt, max_tokens, &sp,
-                                          stream_on_token, &sctx,
-                                          &npt, &nct, &hit_length);
-            } else {
-                text = generate_text_sink(sess, m, prompt, max_tokens, &sp,
-                                          NULL, NULL, &npt, &nct, &hit_length);
-            }
-            free(prompt);
-            if (!text) { /* headers not sent yet (prefill/tokenize failed) */
-                free(sctx.pend);
-                respond_error(c, 500, "generation failed (tokenizer or ctx?)");
-                close(c); free(req);
-                continue;
-            }
-            const char *finish_reason = hit_length ? "length" : "stop";
-            fprintf(stderr, "[bood] %s prompt=%d completion=%d%s\n",
-                    is_chat ? "chat" : "completion", npt, nct,
-                    stream ? " (stream)" : "");
-            if (stream) {
-                stream_finish(&sctx, finish_reason);
-                free(sctx.pend);
-                free(text);
-                close(c); free(req);
-                continue;
-            }
-            /* response must escape the generated text */
-            char *esc = (char *)malloc(strlen(text) * 6 + 16);
-            size_t esc_len = json_escape_into(text, strlen(text), esc, strlen(text) * 6 + 16);
-            char *resp = (char *)malloc(esc_len + strlen(text) + 2048);
-            if (is_chat) {
-                snprintf(resp, esc_len + strlen(text) + 2048,
-                    "{\"id\":\"chatcmpl-bood\",\"object\":\"chat.completion\",\"created\":0,"
-                    "\"model\":\"%s\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\","
-                    "\"content\":\"%s\"},\"finish_reason\":\"%s\"}],"
-                    "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}}",
-                    model_name, esc, finish_reason, npt, nct, npt + nct);
-            } else {
-                snprintf(resp, esc_len + strlen(text) + 2048,
-                    "{\"id\":\"cmpl-bood\",\"object\":\"text_completion\",\"created\":0,"
-                    "\"model\":\"%s\",\"choices\":[{\"index\":0,\"text\":\"%s\","
-                    "\"finish_reason\":\"%s\"}],"
-                    "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}}",
-                    model_name, esc, finish_reason, npt, nct, npt + nct);
-            }
-            respond_json(c, 200, resp);
-            free(text); free(esc); free(resp);
-        } else {
-            respond_error(c, 404, "not found: try GET /health, POST /v1/completions or /v1/chat/completions");
+            if (owners[i]->state == CL_READ) client_read_step(S, owners[i]);
         }
-        close(c);
-        free(req);
     }
-    close(fd);
-    bood_session_free(sess);
-    return 0;
 }

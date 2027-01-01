@@ -57,6 +57,7 @@ test: bood
 	./bood run -m $$tmp/tiny-q4_0.gguf --prompt-tokens 10,20,30,40,50 \
 		-n 8 --greedy --no-chat -t 2 >/dev/null; \
 	$(PYTHON) tools/test_server.py $$tmp/tiny-q4_0.gguf ./bood; \
+	$(PYTHON) tools/test_server_concurrent.py $$tmp/tiny-q4_0.gguf ./bood; \
 	echo "make test: all passed"
 
 clean:
