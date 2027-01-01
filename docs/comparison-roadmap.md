@@ -431,7 +431,11 @@ Landed: (1) **Row-panel GEMM** for the `bood_matmat` fallback types
 (F32/F16/Q2_K/Q3_K/IQ-*): weights dequantized once per row per chunk
 into a per-thread float panel, applied to all tokens — Q2_K 4B-shape
 pp768 3.8 → 27.6/28.1 tok/s (7.3×; remaining gap vs Q4_0 pp ~240 is
-scalar-dequant cost; integer Q2_K/Q3_K kernels remain future work).
+scalar-dequant cost in prefill). Fused integer decode kernels for
+Q2_K/Q3_K followed (2-bit expansion + `madd_epi16` against int8
+activations, per-16 correction sums): Q2_K decode 3.8 → ~32.5 tok/s,
+Q3_K decode 3.0 → ~21 tok/s same-shape interleaved. A batched
+integer prefill GEMM for Q2_K/Q3_K remains future work.
 (2) **Grouped MoE prefill**: tokens routed once, gathered per expert,
 `bood_matmat_expert` gate/up → silu-mul → down, weighted axpy at
 `q_buf` stride (shared expert batched too) — MoE fixture pp768
