@@ -719,29 +719,154 @@ static int eval_prompt_impl(bood_session_t *s, const int32_t *tokens,
 
             memset(s->battn, 0, (size_t)T * q_dim * sizeof(float));
             float scale = 1.0f / sqrtf((float)head_dim);
-            for (uint32_t t = 0; t < T; t++) {
-                uint32_t pos = base + t;
-                for (uint32_t h = 0; h < m->n_head; h++) {
-                    uint32_t kvh = h / group;
-                    const float *qh = s->bq + (size_t)t * q_dim + h * head_dim;
-                    float *scores = s->attn_scores;
-                    float mx = -INFINITY;
-                    for (uint32_t tt = 0; tt <= pos; tt++) {
-                        const float *kt = kv_load_k(s, il, kvh, tt);
-                        float d = dot_f32(qh, kt, head_dim) * scale;
-                        scores[tt] = d;
-                        if (d > mx) mx = d;
-                    }
-                    float sum = softmax_exp(scores, mx, pos + 1);
-                    float inv = 1.0f / sum;
-                    float *oh = s->battn + (size_t)t * q_dim + h * head_dim;
-                    for (uint32_t tt = 0; tt <= pos; tt++) {
-                        float p = scores[tt] * inv;
-                        if (p == 0.0f) continue;
-                        const float *vt = kv_load_v(s, il, kvh, tt);
-                        axpy_f32(oh, p, vt, head_dim);
+            {
+                /* Causal attention in blocks of 4 query tokens per
+                   head: each K/V row then streams once per block
+                   instead of once per query, and (head x token-block)
+                   work items spread over threads. Remainder tokens
+                   (<4) use the plain per-token loop in the same
+                   item space. Q8-KV mode stays serial: kv_load_k/v
+                   share the session dequant scratch buffers. */
+                uint32_t nblk = T / 4;
+                uint32_t ntail = T - nblk * 4;
+                uint32_t nwork = (nblk + ntail) * m->n_head;
+                int nthreads = 1;
+#if defined(_OPENMP)
+                nthreads = omp_get_max_threads();
+#endif
+                float *scores_all = (float *)malloc(
+                    (size_t)nthreads * 4 * s->n_ctx * sizeof(float));
+                if (!scores_all) { /* OOM: s->attn_scores serial path */
+                    nwork = 0; nblk = 0; ntail = T;
+                }
+                #pragma omp parallel if(nwork >= 16 && s->kv_quant != 8 && scores_all)
+                {
+                    float *scores4 = scores_all;
+#if defined(_OPENMP)
+                    scores4 += (size_t)omp_get_thread_num() * 4 * s->n_ctx;
+#endif
+                    #pragma omp for schedule(static, 1)
+                    for (uint32_t w = 0; w < nwork; w++) {
+                        if (scores_all && w < nblk * m->n_head) {
+                            uint32_t t0 = (w / m->n_head) * 4;
+                            uint32_t h = w % m->n_head;
+                            uint32_t kvh = h / group;
+                            const float *qptrs[4];
+                            float *opts[4];
+                            float mx4[4];
+                            for (uint32_t u = 0; u < 4; u++) {
+                                qptrs[u] = s->bq + (size_t)(t0 + u) * q_dim + h * head_dim;
+                                opts[u] = s->battn + (size_t)(t0 + u) * q_dim + h * head_dim;
+                                mx4[u] = -INFINITY;
+                            }
+                            uint32_t posmax = base + t0 + 3;
+                            for (uint32_t tt = 0; tt <= posmax; tt++) {
+                                const float *kt = kv_load_k(s, il, kvh, tt);
+                                float d[4];
+#if defined(__AVX2__) && defined(__FMA__)
+                                __m256 acc[4][2];
+                                for (uint32_t u = 0; u < 4; u++) {
+                                    acc[u][0] = _mm256_setzero_ps();
+                                    acc[u][1] = _mm256_setzero_ps();
+                                }
+                                uint32_t i = 0;
+                                for (; i + 16 <= head_dim; i += 16) {
+                                    __m256 k0 = _mm256_loadu_ps(kt + i);
+                                    __m256 k1 = _mm256_loadu_ps(kt + i + 8);
+                                    for (uint32_t u = 0; u < 4; u++) {
+                                        acc[u][0] = _mm256_fmadd_ps(
+                                            _mm256_loadu_ps(qptrs[u] + i), k0, acc[u][0]);
+                                        acc[u][1] = _mm256_fmadd_ps(
+                                            _mm256_loadu_ps(qptrs[u] + i + 8), k1, acc[u][1]);
+                                    }
+                                }
+                                if (i + 8 <= head_dim) {
+                                    __m256 k0 = _mm256_loadu_ps(kt + i);
+                                    for (uint32_t u = 0; u < 4; u++)
+                                        acc[u][0] = _mm256_fmadd_ps(
+                                            _mm256_loadu_ps(qptrs[u] + i), k0, acc[u][0]);
+                                    i += 8;
+                                }
+                                for (uint32_t u = 0; u < 4; u++)
+                                    d[u] = hsum256_ps(_mm256_add_ps(acc[u][0], acc[u][1]));
+                                for (; i < head_dim; i++)
+                                    for (uint32_t u = 0; u < 4; u++)
+                                        d[u] += qptrs[u][i] * kt[i];
+#else
+                                for (uint32_t u = 0; u < 4; u++)
+                                    d[u] = dot_f32(qptrs[u], kt, head_dim);
+#endif
+                                for (uint32_t u = 0; u < 4; u++) {
+                                    if (tt <= base + t0 + u) {
+                                        float sc = d[u] * scale;
+                                        scores4[(size_t)u * s->n_ctx + tt] = sc;
+                                        if (sc > mx4[u]) mx4[u] = sc;
+                                    }
+                                }
+                            }
+                            float inv[4];
+                            for (uint32_t u = 0; u < 4; u++) {
+                                uint32_t len = base + t0 + u + 1;
+                                float sum = softmax_exp(
+                                    scores4 + (size_t)u * s->n_ctx, mx4[u], len);
+                                inv[u] = 1.0f / sum;
+                            }
+                            for (uint32_t tt = 0; tt <= posmax; tt++) {
+                                const float *vt = kv_load_v(s, il, kvh, tt);
+                                float p[4];
+                                for (uint32_t u = 0; u < 4; u++)
+                                    p[u] = (tt <= base + t0 + u)
+                                        ? scores4[(size_t)u * s->n_ctx + tt] * inv[u] : 0.0f;
+#if defined(__AVX2__) && defined(__FMA__)
+                                uint32_t i = 0;
+                                for (; i + 8 <= head_dim; i += 8) {
+                                    __m256 vv = _mm256_loadu_ps(vt + i);
+                                    for (uint32_t u = 0; u < 4; u++) {
+                                        if (p[u] == 0.0f) continue;
+                                        float *oh = opts[u] + i;
+                                        _mm256_storeu_ps(oh, _mm256_fmadd_ps(
+                                            _mm256_set1_ps(p[u]), vv,
+                                            _mm256_loadu_ps(oh)));
+                                    }
+                                }
+                                for (; i < head_dim; i++)
+                                    for (uint32_t u = 0; u < 4; u++)
+                                        if (p[u] != 0.0f) opts[u][i] += p[u] * vt[i];
+#else
+                                for (uint32_t u = 0; u < 4; u++)
+                                    if (p[u] != 0.0f) axpy_f32(opts[u], p[u], vt, head_dim);
+#endif
+                            }
+                        } else {
+                            /* remainder token (or serial fallback when
+                               scores_all is NULL: buffer is the shared
+                               s->attn_scores, only used single-threaded) */
+                            uint32_t t = nblk * 4 + (w - nblk * m->n_head) / m->n_head;
+                            uint32_t h = (w - nblk * m->n_head) % m->n_head;
+                            uint32_t kvh = h / group;
+                            const float *qh = s->bq + (size_t)t * q_dim + h * head_dim;
+                            float *scores = scores_all ? scores4 : s->attn_scores;
+                            uint32_t pos = base + t;
+                            float mx = -INFINITY;
+                            for (uint32_t tt = 0; tt <= pos; tt++) {
+                                const float *kt = kv_load_k(s, il, kvh, tt);
+                                float d = dot_f32(qh, kt, head_dim) * scale;
+                                scores[tt] = d;
+                                if (d > mx) mx = d;
+                            }
+                            float sum = softmax_exp(scores, mx, pos + 1);
+                            float inv = 1.0f / sum;
+                            float *oh = s->battn + (size_t)t * q_dim + h * head_dim;
+                            for (uint32_t tt = 0; tt <= pos; tt++) {
+                                float p = scores[tt] * inv;
+                                if (p == 0.0f) continue;
+                                const float *vt = kv_load_v(s, il, kvh, tt);
+                                axpy_f32(oh, p, vt, head_dim);
+                            }
+                        }
                     }
                 }
+                free(scores_all);
             }
 
             PROF_REC(s, BOOD_P_ATTN); /* memset + causal attention above */
