@@ -501,6 +501,32 @@ independently. Mappings to blood's pending items:
   implemented: enum, supported, scalar dequant (`bits<<16`), AVX2
   widening matvec; Python mirror + fixture. Reference PASS.
 
+## Status addendum 4 (VNNI Q2_K/Q3_K kernels, 2027-01-02)
+
+The Q2_K/Q3_K VNNI candidate from addendum 3 is implemented
+(`src/quant.c`, AVX-512F/BW/VL/VNNI builds): Q8_K-style internal
+activation blocks (per-256, per-16 scales + group sums),
+`dpbusd` over segment pairs, Q3_K hm-bit folded into the operand,
+vectorized scale/correction builds (vpermps pair broadcasts,
+32-bit-lane `sb16` decode). Batched prefill tiles 4 tokens per
+weight unpack in registers. AVX2 matvecs remain as the non-VNNI
+decode fallback; non-VNNI prefill still uses the panel GEMM.
+
+Measured on the synthetic 4B-shape fixtures (2 vCPU, 2 threads;
+llama.cpp `7f5d680` for reference):
+
+| Type | pp768 | tg128 short ctx | tg128 @768 ctx |
+|---|---|---|---|
+| Q2_K blood | 117–133 tok/s | 102 tok/s | 92–96 tok/s |
+| Q2_K llama.cpp | 187.25 tok/s | 70.72 tok/s | — |
+| Q3_K blood | 123.5 tok/s | 86.6 tok/s | 77.8 tok/s |
+
+vs the previous AVX2-decode + panel-prefill path: Q2_K pp768
+~27 → ~125 (≈4.6×), tg ~34 → ~102; Q3_K pp768 ~26 → 123.5,
+tg ~18 → ~87. Remaining prefill gap (~70% of llama Q2_K pp768)
+is the next target (zmm-width dots, larger token tiles, or a
+T-MAC-style LUT decode path to compare on the same fixtures).
+
 ## Appendix A — Verified vs hypothesis ledger
 
 | Claim | Grade | Basis |

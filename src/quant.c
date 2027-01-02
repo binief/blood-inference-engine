@@ -7,8 +7,9 @@
  * quantized activation vector.
  *
  * Fast paths: Q8_0 and Q4_0 with AVX2 intrinsics, plus AVX-512-VNNI
- * (vpdpbusd) variants when the CPU/build has them, F32/F16 with
- * AVX2+FMA. Everything else (Q4_1/Q5_0/Q5_1, or any type on a pre-AVX2
+ * (vpdpbusd) variants when the CPU/build has them (Q2_K/Q3_K included:
+ * Q8_K-style activation blocks, register-tiled batched GEMM), F32/F16
+ * with AVX2+FMA. Everything else (Q4_1/Q5_0/Q5_1, or any type on a pre-AVX2
  * CPU) uses a correct scalar dequantizing dot product. Rows are split
  * across OpenMP threads when built with -fopenmp.
  *
@@ -1972,6 +1973,410 @@ static void matvec_q6_k(const bood_tensor_t *w, const float *x, float *y,
 }
 
 #if defined(__AVX2__)
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
+/* ---- VNNI K-quant kernels (AXM formulation, independent code): Q8_K-
+   style internal activation blocks (per-256, per-16 scales + group sums),
+   weights masked to unsigned bytes and dotted with dpbusd over seg
+   pairs (lo/hi 128 lanes = subblocks is/is+1). Q3_K folds the hm flag
+   into the operand: wu = q3 | (hm?4:0), correction -4*bsum per seg. ---- */
+typedef struct {
+    float    d[16];     /* per-16 activation scale */
+    int32_t  bsums[16]; /* per-16 sum of qs */
+    int8_t   qs[256];
+} bood_q8k_blk;
+
+static __thread bood_q8k_blk *tls_q8k = NULL;
+static __thread size_t tls_q8k_cap = 0; /* in blocks */
+static bood_q8k_blk *q8k_scratch(size_t nblocks) {
+    if (nblocks > tls_q8k_cap) {
+        free(tls_q8k);
+        tls_q8k = (bood_q8k_blk *)malloc(nblocks * sizeof(bood_q8k_blk));
+        tls_q8k_cap = tls_q8k ? nblocks : 0;
+    }
+    return tls_q8k;
+}
+
+static void quantize_q8k(const float *x, int64_t ncol, bood_q8k_blk *out) {
+    int64_t nb = ncol / 256;
+    for (int64_t b = 0; b < nb; b++) {
+        bood_q8k_blk *blk = &out[b];
+        const float *xb = x + b * 256;
+        for (int g = 0; g < 16; g++) {
+            const float *xg = xb + g * 16;
+            float amax = 0.0f;
+            for (int i = 0; i < 16; i++) {
+                float a = fabsf(xg[i]);
+                if (a > amax) amax = a;
+            }
+            blk->d[g] = (amax > 0.0f) ? amax / 127.0f : 0.0f;
+            float inv = (amax > 0.0f) ? 127.0f / amax : 0.0f;
+            int32_t s = 0;
+            for (int i = 0; i < 16; i++) {
+                int q = (int)lrintf(xg[i] * inv);
+                q = q > 127 ? 127 : q < -127 ? -127 : q;
+                blk->qs[g * 16 + i] = (int8_t)q;
+                s += q;
+            }
+            blk->bsums[g] = s;
+        }
+    }
+}
+
+static float dot_q2_k_vnni(const uint8_t *wp, const bood_q8k_blk *x, int64_t nb) {
+    const __m256i m03 = _mm256_set1_epi8(3);
+    const __m256i m0f = _mm256_set1_epi8(0x0f);
+    static const int32_t pidx[4][8] = {
+        {0,0,0,0,1,1,1,1}, {2,2,2,2,3,3,3,3},
+        {4,4,4,4,5,5,5,5}, {6,6,6,6,7,7,7,7} };
+    __m256 acc = _mm256_setzero_ps();
+    __m256 corrv = _mm256_setzero_ps();
+    for (int64_t b = 0; b < nb; b++) {
+        const uint8_t *blk = wp + b * 84;
+        if (b + 2 < nb) _mm_prefetch((const char *)(blk + 168), _MM_HINT_T0);
+        const uint8_t *scales = blk, *qs = blk + 16;
+        float d = rd_f16(blk + 80), dm = rd_f16(blk + 82);
+        __m256i sci = _mm256_cvtepu8_epi32(
+            _mm_loadl_epi64((const __m128i *)scales));
+        __m256i sci1 = _mm256_cvtepu8_epi32(
+            _mm_loadl_epi64((const __m128i *)(scales + 8)));
+        __m256 dv = _mm256_set1_ps(d), dmv = _mm256_set1_ps(dm);
+        __m256 A6[2], B6[2];
+        A6[0] = _mm256_mul_ps(_mm256_loadu_ps(x[b].d), _mm256_mul_ps(dv,
+            _mm256_cvtepi32_ps(_mm256_and_si256(sci, m0f))));
+        A6[1] = _mm256_mul_ps(_mm256_loadu_ps(x[b].d + 8), _mm256_mul_ps(dv,
+            _mm256_cvtepi32_ps(_mm256_and_si256(sci1, m0f))));
+        B6[0] = _mm256_mul_ps(_mm256_loadu_ps(x[b].d), _mm256_mul_ps(dmv,
+            _mm256_cvtepi32_ps(_mm256_srli_epi32(sci, 4))));
+        B6[1] = _mm256_mul_ps(_mm256_loadu_ps(x[b].d + 8), _mm256_mul_ps(dmv,
+            _mm256_cvtepi32_ps(_mm256_srli_epi32(sci1, 4))));
+        const int8_t *xq = x[b].qs;
+        int is = 0;
+        for (int half = 0; half < 2; half++) {
+            __m256i q = _mm256_loadu_si256((const __m256i *)(qs + half * 32));
+            for (int j = 0; j < 4; j++) {
+                __m256i p = _mm256_dpbusd_epi32(_mm256_setzero_si256(),
+                                                _mm256_and_si256(q, m03),
+                                                _mm256_loadu_si256((const __m256i *)xq));
+                __m256 sv = _mm256_permutevar8x32_ps(A6[half],
+                    _mm256_loadu_si256((const __m256i *)pidx[(is - half * 8) / 2]));
+                acc = fmadd256_ps(sv, _mm256_cvtepi32_ps(p), acc);
+                q = _mm256_srli_epi16(q, 2);
+                xq += 32;
+                is += 2;
+            }
+            corrv = fmadd256_ps(B6[half],
+                                _mm256_cvtepi32_ps(_mm256_loadu_si256(
+                                    (const __m256i *)(x[b].bsums + half * 8))),
+                                corrv);
+        }
+    }
+    return hsum256(acc) - hsum256(corrv);
+}
+
+/* Q3_K 12 scale bytes -> 16 subblock scales (6 bits each), packed
+   four per u32 with lane-wise ops (was a 16-iteration scalar loop —
+   the dominant cost of the Q3_K dot). */
+static inline void q3k_sb16(const uint8_t *scales, uint8_t sb16[16]) {
+    uint32_t s0, s1, s2;
+    memcpy(&s0, scales, 4);
+    memcpy(&s1, scales + 4, 4);
+    memcpy(&s2, scales + 8, 4);
+    uint32_t o0 = (s0 & 0x0f0f0f0fu) | ((s2 & 0x03030303u) << 4);
+    uint32_t o1 = (s1 & 0x0f0f0f0fu) | (((s2 >> 2) & 0x03030303u) << 4);
+    uint32_t o2 = ((s0 >> 4) & 0x0f0f0f0fu) | (((s2 >> 4) & 0x03030303u) << 4);
+    uint32_t o3 = ((s1 >> 4) & 0x0f0f0f0fu) | (((s2 >> 6) & 0x03030303u) << 4);
+    memcpy(sb16, &o0, 4);
+    memcpy(sb16 + 4, &o1, 4);
+    memcpy(sb16 + 8, &o2, 4);
+    memcpy(sb16 + 12, &o3, 4);
+}
+
+static float dot_q3_k_vnni(const uint8_t *wp, const bood_q8k_blk *x, int64_t nb) {
+    const __m256i m03 = _mm256_set1_epi8(3);
+    const __m256i four = _mm256_set1_epi8(4);
+    static const int32_t pidx[4][8] = {
+        {0,0,0,0,1,1,1,1}, {2,2,2,2,3,3,3,3},
+        {4,4,4,4,5,5,5,5}, {6,6,6,6,7,7,7,7} };
+    __m256 acc = _mm256_setzero_ps();
+    __m256 corrv = _mm256_setzero_ps();
+    for (int64_t b = 0; b < nb; b++) {
+        const uint8_t *blk = wp + b * 110;
+        if (b + 2 < nb) _mm_prefetch((const char *)(blk + 220), _MM_HINT_T0);
+        const uint8_t *hm = blk, *qsp = blk + 32, *scales = blk + 96;
+        float d = rd_f16(blk + 108);
+        uint8_t sb16[16];
+        q3k_sb16(scales, sb16);
+        __m256i sbi0 = _mm256_cvtepu8_epi32(
+            _mm_loadl_epi64((const __m128i *)sb16));
+        __m256i sbi1 = _mm256_cvtepu8_epi32(
+            _mm_loadl_epi64((const __m128i *)(sb16 + 8)));
+        __m256 dv = _mm256_set1_ps(d);
+        __m256 A6[2], C6[2];
+        A6[0] = _mm256_mul_ps(_mm256_loadu_ps(x[b].d), _mm256_mul_ps(dv,
+            _mm256_sub_ps(_mm256_cvtepi32_ps(sbi0), _mm256_set1_ps(32.0f))));
+        A6[1] = _mm256_mul_ps(_mm256_loadu_ps(x[b].d + 8), _mm256_mul_ps(dv,
+            _mm256_sub_ps(_mm256_cvtepi32_ps(sbi1), _mm256_set1_ps(32.0f))));
+        __m256 neg4 = _mm256_set1_ps(-4.0f);
+        C6[0] = _mm256_mul_ps(neg4, A6[0]);
+        C6[1] = _mm256_mul_ps(neg4, A6[1]);
+        const __m256i hmv = _mm256_loadu_si256((const __m256i *)hm);
+        const int8_t *xq = x[b].qs;
+        int is = 0;
+        uint8_t m = 1;
+        for (int half = 0; half < 2; half++) {
+            __m256i q = _mm256_loadu_si256((const __m256i *)(qsp + half * 32));
+            for (int j = 0; j < 4; j++) {
+                __mmask32 km = _mm256_test_epi8_mask(hmv, _mm256_set1_epi8((char)m));
+                __m256i wu = _mm256_or_si256(_mm256_and_si256(q, m03),
+                                             _mm256_maskz_mov_epi8(km, four));
+                __m256i p = _mm256_dpbusd_epi32(_mm256_setzero_si256(), wu,
+                                                _mm256_loadu_si256((const __m256i *)xq));
+                __m256 sv = _mm256_permutevar8x32_ps(A6[half],
+                    _mm256_loadu_si256((const __m256i *)pidx[(is - half * 8) / 2]));
+                acc = fmadd256_ps(sv, _mm256_cvtepi32_ps(p), acc);
+                q = _mm256_srli_epi16(q, 2);
+                xq += 32;
+                is += 2;
+                m = (uint8_t)(m << 1);
+            }
+            corrv = fmadd256_ps(C6[half],
+                                _mm256_cvtepi32_ps(_mm256_loadu_si256(
+                                    (const __m256i *)(x[b].bsums + half * 8))),
+                                corrv);
+        }
+    }
+    return hsum256(acc) + hsum256(corrv);
+}
+
+static void matvec_q2_k_vnni(const bood_tensor_t *w, const float *x, float *y,
+                             int64_t nrow, int64_t ncol) {
+    int64_t nb = ncol / 256;
+    bood_q8k_blk *xb = q8k_scratch((size_t)nb);
+    if (!xb) { matvec_scalar(w, x, y, nrow, ncol); return; }
+    quantize_q8k(x, ncol, xb);
+    const uint8_t *W = (const uint8_t *)w->data;
+    #pragma omp parallel for schedule(static) if(nrow >= 512)
+    for (int64_t r = 0; r < nrow; r++)
+        y[r] = dot_q2_k_vnni(W + r * nb * 84, xb, nb);
+}
+
+static void matvec_q3_k_vnni(const bood_tensor_t *w, const float *x, float *y,
+                             int64_t nrow, int64_t ncol) {
+    int64_t nb = ncol / 256;
+    bood_q8k_blk *xb = q8k_scratch((size_t)nb);
+    if (!xb) { matvec_scalar(w, x, y, nrow, ncol); return; }
+    quantize_q8k(x, ncol, xb);
+    const uint8_t *W = (const uint8_t *)w->data;
+    #pragma omp parallel for schedule(static) if(nrow >= 512)
+    for (int64_t r = 0; r < nrow; r++)
+        y[r] = dot_q3_k_vnni(W + r * nb * 110, xb, nb);
+}
+
+/* Batched Q2_K: tokens in register tiles of 4 — each weight operand
+   is unpacked once and dotted against all 4 activation vectors, and
+   the per-segment scales A = qa*d*sc (and the B correction weights)
+   are built vectorized per (token, block), broadcast to segment
+   pairs with one vpermps each. Tail tokens use the scalar-dot path. */
+static void matmat_q2_k_vnni(const bood_tensor_t *w, const float *x, float *y,
+                             uint32_t ntok, int64_t nrow, int64_t ncol) {
+    int64_t nb = ncol / 256;
+    bood_q8k_blk *xb = q8k_scratch((size_t)ntok * (size_t)nb);
+    if (!xb) {
+        for (uint32_t t = 0; t < ntok; t++)
+            matvec_scalar(w, x + (size_t)t * (size_t)ncol,
+                          y + (size_t)t * (size_t)nrow, nrow, ncol);
+        return;
+    }
+    for (uint32_t t = 0; t < ntok; t++)
+        quantize_q8k(x + (size_t)t * (size_t)ncol, ncol, xb + (size_t)t * (size_t)nb);
+    const uint8_t *W = (const uint8_t *)w->data;
+    const __m256i m03 = _mm256_set1_epi8(3);
+    const __m256i m0f = _mm256_set1_epi8(0x0f);
+    static const int32_t pidx[4][8] = {
+        {0,0,0,0,1,1,1,1}, {2,2,2,2,3,3,3,3},
+        {4,4,4,4,5,5,5,5}, {6,6,6,6,7,7,7,7} };
+    #pragma omp parallel for schedule(static) if(nrow >= 512)
+    for (int64_t r = 0; r < nrow; r++) {
+        const uint8_t *wr = W + r * nb * 84;
+        uint32_t t0 = 0;
+        for (; t0 + 4 <= ntok; t0 += 4) {
+            __m256 acc[4], corrv[4];
+            for (int t = 0; t < 4; t++) {
+                acc[t] = _mm256_setzero_ps();
+                corrv[t] = _mm256_setzero_ps();
+            }
+            for (int64_t b = 0; b < nb; b++) {
+                const uint8_t *blk = wr + b * 84;
+                const uint8_t *scales = blk, *qs = blk + 16;
+                float d = rd_f16(blk + 80), dm = rd_f16(blk + 82);
+                const bood_q8k_blk *xt[4];
+                __m256 A6[4][2], B6[4][2];
+                __m256i sci = _mm256_cvtepu8_epi32(
+                    _mm_loadl_epi64((const __m128i *)scales));
+                __m256i sci1 = _mm256_cvtepu8_epi32(
+                    _mm_loadl_epi64((const __m128i *)(scales + 8)));
+                __m256 dv = _mm256_set1_ps(d), dmv = _mm256_set1_ps(dm);
+                __m256 dsc0 = _mm256_mul_ps(dv, _mm256_cvtepi32_ps(
+                    _mm256_and_si256(sci, m0f)));
+                __m256 dsc1 = _mm256_mul_ps(dv, _mm256_cvtepi32_ps(
+                    _mm256_and_si256(sci1, m0f)));
+                __m256 dmc0 = _mm256_mul_ps(dmv, _mm256_cvtepi32_ps(
+                    _mm256_srli_epi32(sci, 4)));
+                __m256 dmc1 = _mm256_mul_ps(dmv, _mm256_cvtepi32_ps(
+                    _mm256_srli_epi32(sci1, 4)));
+                for (int t = 0; t < 4; t++) {
+                    xt[t] = &xb[(size_t)(t0 + t) * (size_t)nb + b];
+                    __m256 qa0 = _mm256_loadu_ps(xt[t]->d);
+                    __m256 qa1 = _mm256_loadu_ps(xt[t]->d + 8);
+                    A6[t][0] = _mm256_mul_ps(qa0, dsc0);
+                    A6[t][1] = _mm256_mul_ps(qa1, dsc1);
+                    B6[t][0] = _mm256_mul_ps(qa0, dmc0);
+                    B6[t][1] = _mm256_mul_ps(qa1, dmc1);
+                }
+                int is = 0;
+                for (int half = 0; half < 2; half++) {
+                    __m256i q = _mm256_loadu_si256(
+                        (const __m256i *)(qs + half * 32));
+                    for (int j = 0; j < 4; j++) {
+                        __m256i wu = _mm256_and_si256(q, m03);
+                        __m256i pidxv = _mm256_loadu_si256(
+                            (const __m256i *)pidx[(is - half * 8) / 2]);
+                        for (int t = 0; t < 4; t++) {
+                            const bood_q8k_blk *xb_t = xt[t];
+                            __m256i p = _mm256_dpbusd_epi32(
+                                _mm256_setzero_si256(), wu,
+                                _mm256_loadu_si256((const __m256i *)
+                                    (xb_t->qs + half * 128 + j * 32)));
+                            __m256 A8 = (half == 0) ? A6[t][0] : A6[t][1];
+                            __m256 sv = _mm256_permutevar8x32_ps(A8, pidxv);
+                            acc[t] = fmadd256_ps(sv, _mm256_cvtepi32_ps(p), acc[t]);
+                        }
+                        q = _mm256_srli_epi16(q, 2);
+                        is += 2;
+                    }
+                    for (int t = 0; t < 4; t++)
+                        corrv[t] = fmadd256_ps(B6[t][half],
+                            _mm256_cvtepi32_ps(_mm256_loadu_si256(
+                                (const __m256i *)(xt[t]->bsums + half * 8))),
+                            corrv[t]);
+                }
+            }
+            for (int t = 0; t < 4; t++)
+                y[(size_t)(t0 + t) * (size_t)nrow + (size_t)r] =
+                    hsum256(acc[t]) - hsum256(corrv[t]);
+        }
+        for (; t0 < ntok; t0++)
+            y[(size_t)t0 * (size_t)nrow + (size_t)r] =
+                dot_q2_k_vnni(wr, xb + (size_t)t0 * (size_t)nb, nb);
+    }
+}
+
+/* Batched Q3_K: same register-tile-4 structure as the Q2_K kernel.
+   The correction weights are -4*A (hm folded into the operand). */
+static void matmat_q3_k_vnni(const bood_tensor_t *w, const float *x, float *y,
+                             uint32_t ntok, int64_t nrow, int64_t ncol) {
+    int64_t nb = ncol / 256;
+    bood_q8k_blk *xb = q8k_scratch((size_t)ntok * (size_t)nb);
+    if (!xb) {
+        for (uint32_t t = 0; t < ntok; t++)
+            matvec_scalar(w, x + (size_t)t * (size_t)ncol,
+                          y + (size_t)t * (size_t)nrow, nrow, ncol);
+        return;
+    }
+    for (uint32_t t = 0; t < ntok; t++)
+        quantize_q8k(x + (size_t)t * (size_t)ncol, ncol, xb + (size_t)t * (size_t)nb);
+    const uint8_t *W = (const uint8_t *)w->data;
+    const __m256i m03 = _mm256_set1_epi8(3);
+    const __m256i four = _mm256_set1_epi8(4);
+    static const int32_t pidx[4][8] = {
+        {0,0,0,0,1,1,1,1}, {2,2,2,2,3,3,3,3},
+        {4,4,4,4,5,5,5,5}, {6,6,6,6,7,7,7,7} };
+    #pragma omp parallel for schedule(static) if(nrow >= 512)
+    for (int64_t r = 0; r < nrow; r++) {
+        const uint8_t *wr = W + r * nb * 110;
+        uint32_t t0 = 0;
+        for (; t0 + 4 <= ntok; t0 += 4) {
+            __m256 acc[4], corrv[4];
+            for (int t = 0; t < 4; t++) {
+                acc[t] = _mm256_setzero_ps();
+                corrv[t] = _mm256_setzero_ps();
+            }
+            for (int64_t b = 0; b < nb; b++) {
+                const uint8_t *blk = wr + b * 110;
+                const uint8_t *hm = blk, *qsp = blk + 32, *scales = blk + 96;
+                float d = rd_f16(blk + 108);
+                uint8_t sb16[16];
+                q3k_sb16(scales, sb16);
+                const __m256i hmv = _mm256_loadu_si256((const __m256i *)hm);
+                const bood_q8k_blk *xt[4];
+                __m256 A6[4][2], C6[4][2];
+                __m256i sbi0 = _mm256_cvtepu8_epi32(
+                    _mm_loadl_epi64((const __m128i *)sb16));
+                __m256i sbi1 = _mm256_cvtepu8_epi32(
+                    _mm_loadl_epi64((const __m128i *)(sb16 + 8)));
+                __m256 dv = _mm256_set1_ps(d);
+                __m256 dsb0 = _mm256_mul_ps(dv, _mm256_sub_ps(
+                    _mm256_cvtepi32_ps(sbi0), _mm256_set1_ps(32.0f)));
+                __m256 dsb1 = _mm256_mul_ps(dv, _mm256_sub_ps(
+                    _mm256_cvtepi32_ps(sbi1), _mm256_set1_ps(32.0f)));
+                __m256 neg4 = _mm256_set1_ps(-4.0f);
+                for (int t = 0; t < 4; t++) {
+                    xt[t] = &xb[(size_t)(t0 + t) * (size_t)nb + b];
+                    __m256 qa0 = _mm256_loadu_ps(xt[t]->d);
+                    __m256 qa1 = _mm256_loadu_ps(xt[t]->d + 8);
+                    A6[t][0] = _mm256_mul_ps(qa0, dsb0);
+                    A6[t][1] = _mm256_mul_ps(qa1, dsb1);
+                    C6[t][0] = _mm256_mul_ps(neg4, A6[t][0]);
+                    C6[t][1] = _mm256_mul_ps(neg4, A6[t][1]);
+                }
+                int is = 0;
+                uint8_t m = 1;
+                for (int half = 0; half < 2; half++) {
+                    __m256i q = _mm256_loadu_si256(
+                        (const __m256i *)(qsp + half * 32));
+                    for (int j = 0; j < 4; j++) {
+                        __mmask32 km = _mm256_test_epi8_mask(hmv,
+                            _mm256_set1_epi8((char)m));
+                        __m256i wu = _mm256_or_si256(
+                            _mm256_and_si256(q, m03),
+                            _mm256_maskz_mov_epi8(km, four));
+                        __m256i pidxv = _mm256_loadu_si256(
+                            (const __m256i *)pidx[(is - half * 8) / 2]);
+                        for (int t = 0; t < 4; t++) {
+                            const bood_q8k_blk *xb_t = xt[t];
+                            __m256i p = _mm256_dpbusd_epi32(
+                                _mm256_setzero_si256(), wu,
+                                _mm256_loadu_si256((const __m256i *)
+                                    (xb_t->qs + half * 128 + j * 32)));
+                            __m256 A8 = (half == 0) ? A6[t][0] : A6[t][1];
+                            __m256 sv = _mm256_permutevar8x32_ps(A8, pidxv);
+                            acc[t] = fmadd256_ps(sv, _mm256_cvtepi32_ps(p), acc[t]);
+                        }
+                        q = _mm256_srli_epi16(q, 2);
+                        is += 2;
+                        m = (uint8_t)(m << 1);
+                    }
+                    for (int t = 0; t < 4; t++)
+                        corrv[t] = fmadd256_ps(C6[t][half],
+                            _mm256_cvtepi32_ps(_mm256_loadu_si256(
+                                (const __m256i *)(xt[t]->bsums + half * 8))),
+                            corrv[t]);
+                }
+            }
+            for (int t = 0; t < 4; t++)
+                y[(size_t)(t0 + t) * (size_t)nrow + (size_t)r] =
+                    hsum256(acc[t]) + hsum256(corrv[t]);
+        }
+        for (; t0 < ntok; t0++)
+            y[(size_t)t0 * (size_t)nrow + (size_t)r] =
+                dot_q3_k_vnni(wr, xb + (size_t)t0 * (size_t)nb, nb);
+    }
+}
+#endif /* AVX512F+BW+VL+VNNI */
+
+/* AVX2 Q2_K/Q3_K fallbacks: compiled out on AVX-512-VNNI builds,
+   where the VNNI kernels above are always preferred. */
+#if !defined(__AVX512F__) || !defined(__AVX512BW__) || !defined(__AVX512VL__) || !defined(__AVX512VNNI__)
 /* Q2_K fused integer matvec: activations int8 per 32 (quantize_act),
    weights 2-bit. Per 16-elem subblock value = A*q - B with
    A = d*(sc&0xf), B = dm*(sc>>4); contribution =
@@ -2101,6 +2506,7 @@ static void matvec_q3_k(const bood_tensor_t *w, const float *x, float *y,
     }
     free(sum16);
 }
+#endif /* AVX2 Q2_K/Q3_K fallbacks */
 
 /* BF16 matvec: widen u16 -> u32 << 16 -> f32 (no F16C needed). */
 static void matvec_bf16_avx(const bood_tensor_t *w, const float *x, float *y,
@@ -3231,7 +3637,12 @@ void bood_matmat(const bood_tensor_t *w, const float *x, float *y,
                     w->type == BOOD_GGML_Q5_1)) ||
                   (ncol % 256 == 0 &&
                    (w->type == BOOD_GGML_Q4_K || w->type == BOOD_GGML_Q5_K ||
-                    w->type == BOOD_GGML_Q6_K));
+                    w->type == BOOD_GGML_Q6_K))
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
+                  || (ncol % 256 == 0 &&
+                      (w->type == BOOD_GGML_Q2_K || w->type == BOOD_GGML_Q3_K))
+#endif
+                  ;
     if (batched) {
         /* chunk internally so the per-chunk activation buffers and the
            acc[] arrays in the kernels stay bounded for any ntok */
@@ -3268,6 +3679,10 @@ void bood_matmat(const bood_tensor_t *w, const float *x, float *y,
             case BOOD_GGML_Q5_1: matmat_q5_1(w, xc, yc, chunk, nrow, ncol); break;
             case BOOD_GGML_Q4_K: matmat_q4_k(w, xc, yc, chunk, nrow, ncol); break;
             case BOOD_GGML_Q5_K: matmat_q5_k(w, xc, yc, chunk, nrow, ncol); break;
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
+            case BOOD_GGML_Q2_K: matmat_q2_k_vnni(w, xc, yc, chunk, nrow, ncol); break;
+            case BOOD_GGML_Q3_K: matmat_q3_k_vnni(w, xc, yc, chunk, nrow, ncol); break;
+#endif
             default:             matmat_q6_k(w, xc, yc, chunk, nrow, ncol); break;
             }
         }
@@ -3454,10 +3869,24 @@ void bood_matvec(const bood_tensor_t *w, const float *x, float *y) {
         break;
 #if defined(__AVX2__)
     case BOOD_GGML_Q2_K:
-        if (ncol % 256 == 0) { matvec_q2_k(w, x, y, nrow, ncol); return; }
+        if (ncol % 256 == 0) {
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
+            matvec_q2_k_vnni(w, x, y, nrow, ncol);
+#else
+            matvec_q2_k(w, x, y, nrow, ncol);
+#endif
+            return;
+        }
         break;
     case BOOD_GGML_Q3_K:
-        if (ncol % 256 == 0) { matvec_q3_k(w, x, y, nrow, ncol); return; }
+        if (ncol % 256 == 0) {
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
+            matvec_q3_k_vnni(w, x, y, nrow, ncol);
+#else
+            matvec_q3_k(w, x, y, nrow, ncol);
+#endif
+            return;
+        }
         break;
 #endif
 #if defined(__AVX2__) && defined(__FMA__)
