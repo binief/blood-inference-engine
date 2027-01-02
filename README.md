@@ -26,10 +26,12 @@ vs llama.cpp `7f5d680` measured on the same box:
 | decode @ ~4k ctx, F32 KV | ~29 tok/s | — | KV-traffic bound |
 | decode @ ~4k ctx, `BOOD_KV_Q8=1` | ~38–47 tok/s | — | integer KV decode path |
 
-Same fixtures in Q2_K/Q3_K (AVX-512-VNNI kernels): Q2_K pp768
-~117–133 tok/s (llama.cpp 187.25), tg128 ~102 short-ctx / ~92–96
-@768 ctx (llama.cpp 70.72 short-ctx); Q3_K pp768 123.5, tg128
-~87 short-ctx. Details in `docs/comparison-roadmap.md` addendum 4.
+Same fixtures in Q2_K/Q3_K (harness medians, `tools/bench_harness.py`):
+Q2_K pp768 ~96 (AVX2) / ~121 (AVX-512BW) / ~114 (VNNI) tok/s vs
+llama.cpp ~334; tg128 ~57 / ~62 / ~63 vs ~77. Q3_K is similar
+(pp768 ~86–111 vs ~520; tg128 ~46–53 vs ~58). Prefill chunking is
+the main remaining gap. Details in `docs/comparison-roadmap.md`
+addenda 4–5.
 
 How we got there: batched prefill in 32-token chunks (weights streamed
 once per chunk), an AVX-512-VNNI lane-per-row GEMM over a load-time
@@ -141,15 +143,17 @@ curl localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
 - **Kernel coverage varies by type**: Q4_K has a full integer-dot
   kernel (AVX2/VNNI, decode ≈ Q4_0 on same-size synthetic models);
   Q5_K/Q6_K extract values (SIMD extraction) then use AVX2 dots
-  (~70–80% of Q4_0 speed synthetic); Q2_K/Q3_K have AVX-512-VNNI
-  integer kernels (dpbusd vs Q8_K-style activations; AVX2 decode
-  fallback and panel-GEMM prefill on non-VNNI builds). All nine IQ
+  (~70–80% of Q4_0 speed synthetic); Q2_K/Q3_K have integer
+  kernels on all three x86 paths (AVX-512-VNNI `dpbusd`, AVX-512BW
+  and AVX2 `maddubs` vs Q8_K-style activations), selected at
+  runtime via CPUID (`BOOD_ISA` overrides/caps the level) so a
+  VNNI build runs correctly on Skylake-class CPUs. All nine IQ
   quants use the scalar dequantizing matvec (correct, but several×
   slower — IQ is a correctness fallback, not a speed path).
   Q4_1/Q5_0/Q5_1 have integer kernels.
 - **Prefill**: 32-token matmat chunks for
-  Q8_0/Q4_0/Q4_1/Q5_0/Q5_1/Q4_K/Q5_K/Q6_K (plus Q2_K/Q3_K on
-  AVX-512-VNNI builds); other types use the panel GEMM inside
+  Q8_0/Q4_0/Q4_1/Q5_0/Q5_1/Q4_K/Q5_K/Q6_K/Q2_K/Q3_K (tiled integer
+  kernels on VNNI/BW/AVX2); other types use the panel GEMM inside
   `bood_matmat`. The packed-GEMM
   fast path covers only 2D Q4_0/Q8_0 tensors (ncol % 32 == 0,
   nrow % 16 == 0) on AVX-512F+VNNI builds, and the packed layout

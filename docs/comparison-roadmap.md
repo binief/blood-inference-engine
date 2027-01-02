@@ -527,6 +527,54 @@ tg ~18 → ~87. Remaining prefill gap (~70% of llama Q2_K pp768)
 is the next target (zmm-width dots, larger token tiles, or a
 T-MAC-style LUT decode path to compare on the same fixtures).
 
+## Status addendum 5 (runtime ISA dispatch + BW/AVX2 paths, 2027-01-02)
+
+For competition-style reruns on Skylake-class CPUs (AVX-512F+BW, no
+VNNI), Q2_K/Q3_K kernel selection is now runtime-based
+(`bood_isa_level()` in `src/quant.c`, declared in `bood.h`): CPUID +
+OS vector-state probed once; `BOOD_ISA=avx2|avx512|vnni|scalar` caps
+the detected level (clamped to what the CPU has; effective level is
+printed to stderr when the env var is set). A build targeting VNNI
+running on a BW-only CPU warns once and routes Q2_K/Q3_K correctly
+instead of faulting; other kernel families still select at compile
+time (the warning says so).
+
+- **AVX-512BW path**: the Q2_K/Q3_K dots ported to maddubs+madd on
+  zmm (64 elems/step) with the same vector-accumulator/vpermps
+  structure. Saturation is impossible by operand ranges (weights
+  ≤7 unsigned after the hm fold, activations clamped to ±127 →
+  pair sums ≤1778); `tools/overflow_test.c` now proves this at the
+  extremes on all paths (wired into `make test` ×3 BOOD_ISA levels).
+- **AVX2 path**: tile-4 tiled matmat (maddubs ymm) replaces the
+  panel GEMM for Q2_K/Q3_K prefill; the Q8_K-based AVX2 dot also
+  replaces the older per-32 AVX2 matvecs for decode (~2× tg).
+  The older kernels were deleted.
+- **Real-quantizer gate**: llama-quantize (7f5d680) Q2_K/Q3_K files
+  from an F32 fixture vs blood — first-token top-5 logits: identical
+  argmax and top-4 set on all three ISA paths, max |Δ| ≤ 0.10
+  (logits ≈3). Greedy agreement holds to token 33 (Q2_K) / 7
+  (Q3_K) before random-weight logit noise decorrelates sequences.
+  Regression gate for future kernel changes: argmax match and
+  top-5 max |Δ| ≤ 0.25 by this procedure.
+- **Q6_K measured, left alone**: on identical shapes Q6_K streams
+  12.7–14.2 GB/s decode (byte-proportional to Q4_K/Q4_0); no
+  kernel pathology. For Q2_K/Q3_K models its share is zero.
+- **Harness**: `tools/bench_harness.py` (stdlib only, notebook-safe)
+  records CPU/flags/commits + medians to JSON. Latest run
+  (Xeon 2 vCPU, -t 2, pp768/tg128 medians of 3):
+
+| Model | blood avx2 | blood avx512 | blood vnni | llama.cpp |
+|---|---|---|---|---|
+| Q2_K pp768 | 96.4 | 120.7 | 113.7 | 333.6 |
+| Q2_K tg128 | 56.9 | 61.9 | 63.4 | 76.8 |
+| Q3_K pp768 | 86.1 | 111.4 | 108.6 | 520.0 |
+| Q3_K tg128 | 45.5 | 50.9 | 52.7 | 57.5 |
+
+Remaining prefill gap is mostly chunking: blood processes 32-token
+chunks (weights re-streamed per chunk) vs llama's full-prompt
+batching. Next lever: larger prefill chunks for the tiled kernels
+(engine `batch_cap` work), then zmm VNNI dots / tile-8.
+
 ## Appendix A — Verified vs hypothesis ledger
 
 | Claim | Grade | Basis |

@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""Benchmark harness: blood vs llama.cpp on the same GGUF, recording
+the environment in JSON. Runnable standalone or in a Kaggle notebook:
+
+    import subprocess, sys
+    subprocess.run([sys.executable, "tools/bench_harness.py",
+                    "--model", "model-q2_k.gguf", "--llama", "./llama-bench",
+                    "--llama-dir", "/path/to/llama.cpp",
+                    "--out", "bench-results.json"], check=True)
+
+Runs blood at -t THREADS for each requested ISA path
+(--isa avx2,avx512,vnni; BOOD_ISA is clamped to what the CPU has, and
+the effective level is parsed from blood's stderr and recorded) and
+llama-bench once per model. Reports medians over --reps runs.
+
+Prompt token ids are derived from the model's vocab size (read via
+`bood info`) so the same script works on synthetic and real GGUFs.
+Stdlib only.
+"""
+import argparse
+import json
+import os
+import platform
+import re
+import statistics
+import subprocess
+import sys
+import time
+
+
+def cpu_info():
+    info = {"model": "unknown", "machine": platform.machine(),
+            "logical_cpus": os.cpu_count() or 0, "flags": {}}
+    try:
+        text = open("/proc/cpuinfo").read()
+    except OSError:
+        return info
+    m = re.search(r"model name\s*:\s*(.+)", text)
+    if m:
+        info["model"] = m.group(1).strip()
+    flags = ""
+    m = re.search(r"^flags\s*:\s*(.+)$", text, re.M)
+    if m:
+        flags = m.group(1)
+    for f in ("avx2", "avx512f", "avx512bw", "avx512vl", "avx512vnni",
+              "avx512_vnni", "fma", "f16c", "bmi2"):
+        info["flags"][f] = f in flags.split()
+    return info
+
+
+def git_commit(path):
+    try:
+        out = subprocess.run(
+            ["git", "-C", path, "rev-parse", "HEAD"],
+            capture_output=True, text=True, timeout=10)
+        if out.returncode == 0:
+            return out.stdout.strip()
+    except Exception:
+        pass
+    return "unknown"
+
+
+def blood_vocab(bood, model):
+    try:
+        out = subprocess.run([bood, "info", "-m", model],
+                             capture_output=True, text=True, errors="replace", timeout=60)
+        m = re.search(r"vocab=(\d+)", out.stdout + out.stderr)
+        if m:
+            return int(m.group(1))
+    except Exception:
+        pass
+    return 300
+
+
+def prompt_ids(vocab, n):
+    v = vocab if vocab > 32 else 300
+    return ",".join(str((10 + 7 * i) % v) for i in range(n))
+
+
+_BLOOD_RE = re.compile(
+    r"prefill=([\d.]+) tok/s.*decode=([\d.]+) tok/s")
+_ISA_RE = re.compile(r"effective ISA level (\d+)")
+
+
+def run_blood_once(bood, model, ids, gen, threads, isa):
+    env = dict(os.environ)
+    if isa:
+        env["BOOD_ISA"] = isa
+    out = subprocess.run(
+        [bood, "bench", "-m", model, "--prompt-tokens", ids,
+         "-n", str(gen), "-t", str(threads)],
+        capture_output=True, text=True, errors="replace", timeout=3600, env=env)
+    text = out.stdout + out.stderr
+    m = _BLOOD_RE.search(text)
+    if not m:
+        raise RuntimeError(f"could not parse blood bench output:\n{text[-2000:]}")
+    mi = _ISA_RE.search(text)
+    return float(m.group(1)), float(m.group(2)), (int(mi.group(1)) if mi else None)
+
+
+def run_llama_once(llama_bench, model, pp, gen, threads):
+    out = subprocess.run(
+        [llama_bench, "-m", model, "-t", str(threads),
+         "-p", str(pp), "-n", str(gen), "-r", "1"],
+        capture_output=True, text=True, errors="replace", timeout=3600)
+    text = out.stdout + out.stderr
+    mp = re.search(r"pp%d[^|]*\|\s*([\d.]+)" % pp, text)
+    mg = re.search(r"tg%d[^|]*\|\s*([\d.]+)" % gen, text)
+    if not mp or not mg:
+        raise RuntimeError(f"could not parse llama-bench output:\n{text[-2000:]}")
+    return float(mp.group(1)), float(mg.group(1))
+
+
+def median(xs):
+    return statistics.median(xs) if xs else None
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--model", action="append", required=True,
+                    help="GGUF model path (repeatable)")
+    ap.add_argument("--bood", default="./bood")
+    ap.add_argument("--llama", default=None, help="path to llama-bench")
+    ap.add_argument("--llama-dir", default=None,
+                    help="llama.cpp checkout (for its commit hash)")
+    ap.add_argument("--llama-commit", default=None)
+    ap.add_argument("--threads", type=int, default=2)
+    ap.add_argument("--reps", type=int, default=3)
+    ap.add_argument("--pp", type=int, default=768, help="prompt tokens")
+    ap.add_argument("--gen", type=int, default=128, help="generated tokens")
+    ap.add_argument("--isa", default="avx2,avx512,vnni",
+                    help="comma-separated BOOD_ISA values for blood")
+    ap.add_argument("--out", default="bench-results.json")
+    args = ap.parse_args()
+
+    blood_commit = git_commit(".")
+    llama_commit = args.llama_commit or (
+        git_commit(args.llama_dir) if args.llama_dir else "unknown")
+    isas = [s.strip() for s in args.isa.split(",") if s.strip()]
+    results = []
+    for model in args.model:
+        vocab = blood_vocab(args.bood, model)
+        ids = prompt_ids(vocab, args.pp)
+        for isa in isas:
+            pres, decs, eff = [], [], None
+            for _ in range(args.reps):
+                p, d, e = run_blood_once(args.bood, model, ids, args.gen,
+                                         args.threads, isa)
+                pres.append(p)
+                decs.append(d)
+                eff = e
+            results.append({
+                "model": model, "engine": "blood",
+                "isa_requested": isa, "isa_effective": eff,
+                "prefill_tok_s_median": median(pres),
+                "decode_tok_s_median": median(decs),
+                "prefill_runs": pres, "decode_runs": decs,
+            })
+            print(f"blood  {model} ISA={isa} (eff {eff}) "
+                  f"pp{args.pp}={median(pres):.1f} tg={median(decs):.1f} tok/s")
+        if args.llama:
+            pres, decs = [], []
+            for _ in range(args.reps):
+                p, d = run_llama_once(args.llama, model, args.pp, args.gen,
+                                      args.threads)
+                pres.append(p)
+                decs.append(d)
+            results.append({
+                "model": model, "engine": "llama.cpp",
+                "prefill_tok_s_median": median(pres),
+                "decode_tok_s_median": median(decs),
+                "prefill_runs": pres, "decode_runs": decs,
+            })
+            print(f"llama  {model} pp{args.pp}={median(pres):.1f} "
+                  f"tg={median(decs):.1f} tok/s")
+
+    report = {
+        "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "cpu": cpu_info(),
+        "blood_commit": blood_commit,
+        "llama_commit": llama_commit,
+        "threads": args.threads,
+        "reps": args.reps,
+        "prompt_tokens": args.pp,
+        "gen_tokens": args.gen,
+        "results": results,
+    }
+    with open(args.out, "w") as f:
+        json.dump(report, f, indent=2)
+    print(f"wrote {args.out}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
