@@ -86,6 +86,9 @@ def run_blood_once(bood, model, ids, gen, threads, isa):
     env = dict(os.environ)
     if isa:
         env["BOOD_ISA"] = isa
+    # measure pure kernel paths; the level-3 prefill calibration pick
+    # is a runtime default, not a kernel property
+    env["BOOD_NO_CALIB"] = "1"
     out = subprocess.run(
         [bood, "bench", "-m", model, "--prompt-tokens", ids,
          "-n", str(gen), "-t", str(threads)],

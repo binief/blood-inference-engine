@@ -575,6 +575,83 @@ chunks (weights re-streamed per chunk) vs llama's full-prompt
 batching. Next lever: larger prefill chunks for the tiled kernels
 (engine `batch_cap` work), then zmm VNNI dots / tile-8.
 
+> **Correction (addendum 6, below):** the chunking hypothesis was
+> tested and rejected — chunk 32 is optimal; prefill is
+> compute-bound, not streaming-bound. The quoted llama.cpp pp768
+> figures also proved unstable across sessions on this shared
+> sandbox; see addendum 6 for the single-host re-run.
+
+## Status addendum 6 (CPUID fix, chunk A/B, per-phase calibration, logit gate, 2027-01-02)
+
+A code review of the Q2_K/Q3_K kernels found one real bug and
+flagged that the addendum-5 prefill conclusion no longer held.
+All five review items are addressed here.
+
+**1. CPUID AVX2-bit bug (fixed).** `bood_detect_isa` gated the AVX2
+level on leaf-1 ECX bit 5 — that's VMX, not AVX2. Correct bits:
+AVX = leaf-1 ECX bit 28; AVX2 = leaf-7 EBX bit 5. On a VMX-less
+cloud VM (Kaggle-class) detection returned level 0 (scalar Q2_K/Q3_K)
+and the AVX-512 levels were unreachable (they required level ≥ 1
+first). Refactored into a pure helper
+`bood_isa_from_leaves(leaf1_ecx, xcr0, maxleaf, leaf7_ebx, leaf7_ecx)`
+so the logic is unit-testable without the instructions; requires
+maxleaf ≥ 7 for the AVX2 bit, XCR0 ymm (0x6) for level ≥ 1, XCR0
+zmm (0xe6) for level ≥ 2. `tools/isa_test.c` (11 synthetic cases,
+incl. an `avx2-no-vmx` regression case) is wired into `make test`.
+Prior `BOOD_ISA=avx2` rows could only *lower* the detected level,
+so on a VMX-less host they may have measured the scalar path; the
+bench host here exposes VMX, which hid the bug.
+
+**2. Single-host harness re-run.** Same host, same flags, medians of
+3, `tools/bench_harness.py` with `BOOD_NO_CALIB=1` (pure kernel
+paths). Blood `1e3ee2d` + uncommitted review fixes; llama.cpp
+`7f5d680`; Xeon AVX512-VNNI, 2 vCPU; qwen3-4B-shape synthetic
+fixtures:
+
+| Model | blood avx2 | blood avx512 | blood vnni | llama.cpp |
+|---|---|---|---|---|
+| Q2_K pp768 | 96.0 | 108.3 | 101.2 | 207.7 |
+| Q2_K tg128 | 68.2 | 67.9 | 69.7 | 77.5 |
+| Q3_K pp768 | 87.0 | 92.7 | 101.3 | 404.5 |
+| Q3_K tg128 | 56.5 | 51.9 | 58.5 | 58.1 |
+
+llama.cpp pp768 varies widely between sessions on this shared
+2-vCPU sandbox (207–520 across runs) — treat its absolute prefill
+figures here as indicative, not precise. Decode is at/near parity
+on Q3_K and within ~15% on Q2_K.
+
+**3. Larger prefill chunks: hypothesis rejected.** Chunk 64/128
+(`-DBOOD_PREFILL_CHUNK=…`, new `#ifndef` guard in `bood.h`, default
+32 unchanged) measured monotonically worse than 32 (vnni Q2_K
+pp768 96.4 / 89.2 / 84.6 for 32/64/128; worse on every ISA×model
+combo). The 24 re-streams cost ~0.2 s of an ~8 s prefill; prefill is
+compute-bound, and larger chunks spill the activation scratch out
+of L2. The addendum-5 "chunking is the main prefill issue"
+conclusion is withdrawn.
+
+**4. Per-phase prefill kernel calibration.** On this Xeon the zmm
+maddubs BW path beats the 256-bit `dpbusd` VNNI path on Q2_K
+prefill (decode is a wash), while Q3_K favors VNNI. Level-order
+dispatch (VNNI over BW) stays for decode, but the first batched
+Q2_K/Q3_K matmat call runs a short gate-shape (9728×2560, ntok=32,
+best-of-3) calibration and picks the prefill kernel for the
+process lifetime (`bood_pick_matmat_k` in `src/quant.c`); BW must
+win by >3% to displace VNNI. Calibration shape matters: a small
+hot 512-row tensor ranked the kernels opposite to end-to-end
+streaming. `BOOD_NO_CALIB=1` disables it (harness uses this for
+pure-path numbers). On this host it picks BW for Q2_K prefill
+(pp768 104.5 vs 101.2 pure vnni) and VNNI for Q3_K.
+
+**5. Logit gate in `make test`.** `tools/gate_check.py` +
+`tools/llama_logits.c`: quantizes a d=512 F32 fixture with the real
+`llama-quantize`, then compares blood vs libllama top-5 first-token
+logits and greedy continuation on the same Q2_K/Q3_K files. Gate =
+argmax match and top-5 max|Δ| ≤ 0.25 (measured: Q2_K 0.062, Q3_K
+0.099; greedy first divergence at tok 33 / tok 7 on random weights,
+reported informationally). Without a built llama.cpp checkout it
+SKIP-passes so plain `make test` stays green; enable with
+`LLAMA_DIR=/path/to/llama.cpp make test`.
+
 ## Appendix A — Verified vs hypothesis ledger
 
 | Claim | Grade | Basis |
