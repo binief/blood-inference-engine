@@ -222,8 +222,10 @@ float bood_fp16_to_f32(uint16_t h);
    to the detected level). */
 int bood_isa_level(void);
 /* Resolve per-phase Q2_K/Q3_K kernel selection once per process
-   (calibration + env overrides); called by bood_model_load. */
-void bood_calibrate_kernels(void);
+   (on-model calibration + env overrides); called by
+   bood_model_load with the loaded model (its tensors are the
+   calibration subjects; NULL resolves to slot defaults). */
+void bood_calibrate_kernels(const bood_model_t *m);
 int   bood_ggml_block_size(uint32_t type);
 int   bood_ggml_type_size(uint32_t type);
 bool  bood_ggml_supported(uint32_t type);

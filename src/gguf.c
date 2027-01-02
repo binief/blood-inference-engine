@@ -431,7 +431,7 @@ int bood_model_load(const char *path, bood_model_t **out,
 
     /* grouped repack for the hot matvec/matmat types (quant.c) */
     bood_pack_grouped(m);
-    bood_calibrate_kernels(); /* once-per-process kernel selection */
+    bood_calibrate_kernels(m); /* once-per-process kernel selection */
 
     *out = m;
     return 0;

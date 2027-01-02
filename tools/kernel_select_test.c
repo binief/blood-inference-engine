@@ -1,16 +1,21 @@
 /* Kernel-selection tests for the per-phase Q2_K/Q3_K dispatch:
- *   - margin rule with stub timings (9% keeps the default, 11%
- *     switches, ties keep the default, exact-margin switches)
+ *   - pairwise decision rule with stub timings (bood_decide_kernel:
+ *     4% win keeps the default, 6% win at 5/5 switches, 6% win at
+ *     3/5 keeps, ties keep, 4/5 at the boundary switches)
+ *   - slot defaults from bood_default_kernel_table (fall back to
+ *     the level-order best candidate when the entry is unavailable)
  *   - override parsing and clamping to the candidate set
+ *   - absent-type handling with a stub model (no Q3_K tensors:
+ *     has_type false, no calibration tensor, defaults kept)
  *   - env-driven resolution with timing off (BOOD_PREFILL_KERNEL /
  *     BOOD_DECODE_KERNEL routing, clamping, garbage values)
- *   - fp16 round-trip of the calibration scale value (0.0123)
  *
  * Portable: exercises only the non-timing selection machinery in
  * src/quant.c (included directly, like tools/isa_detect_test.c).
- * Expected selections are computed from bood_cand_mask() so the
- * test adapts to the build's compiled kernel set; the margin
- * logic itself is checked against absolute stub timings.
+ * Expected selections are computed from bood_cand_mask() /
+ * bood_slot_default() so the test adapts to the build's compiled
+ * kernel set and to the measured default table; the decision rule
+ * itself is checked against absolute stub timings.
  *
  * Build exactly like tools/overflow_test.c; wired into `make test`.
  */
@@ -47,7 +52,7 @@ static void resolve_case(const char *tag, int level, const char *pre,
     if (dec) setenv("BOOD_DECODE_KERNEL", dec, 1);
     else unsetenv("BOOD_DECODE_KERNEL");
     atomic_store(&bood_sel_state, 0);
-    bood_resolve_selection(level, 0);
+    bood_resolve_selection(NULL, level, 0);
     char name[96];
     snprintf(name, sizeof name, "%s Q2 prefill", tag);
     check(name, bood_sel[0][0], want[0][0]);
@@ -59,54 +64,85 @@ static void resolve_case(const char *tag, int level, const char *pre,
     check(name, bood_sel[1][1], want[1][1]);
 }
 
+static void fill_defaults(int level, int w[2][2]) {
+    int mask = bood_cand_mask(level);
+    for (int i = 0; i < 2; i++)
+        for (int j = 0; j < 2; j++) w[i][j] = bood_slot_default(mask, i, j);
+}
+
 int main(void) {
     unsetenv("BOOD_PREFILL_KERNEL");
     unsetenv("BOOD_DECODE_KERNEL");
     unsetenv("BOOD_CALIB_MARGIN_PCT");
+    unsetenv("BOOD_NO_CALIB");
 
-    /* ---- margin rule (stub timings, full candidate mask) ---- */
+#if defined(__x86_64__) && defined(__AVX2__)
+    /* ---- pairwise decision rule (stub timings, margin 5%) ---- */
+    double def[5] = { 100, 100, 100, 100, 100 };
+    double chal[5];
+    for (int i = 0; i < 5; i++) chal[i] = 96;
+    check("decide: 4% win 5/5 keeps default",
+          bood_decide_kernel(def, chal, 5, 5), 0);
+    for (int i = 0; i < 5; i++) chal[i] = 94;
+    check("decide: 6% win 5/5 switches",
+          bood_decide_kernel(def, chal, 5, 5), 1);
+    double chal3[5] = { 94, 94, 94, 105, 105 };
+    check("decide: 6% median win 3/5 keeps",
+          bood_decide_kernel(def, chal3, 5, 5), 0);
+    for (int i = 0; i < 5; i++) chal[i] = 100;
+    check("decide: tie keeps default",
+          bood_decide_kernel(def, chal, 5, 5), 0);
+    double chal4[5] = { 94, 94, 94, 94, 105 };
+    check("decide: 6% win 4/5 boundary switches",
+          bood_decide_kernel(def, chal4, 5, 5), 1);
+    for (int i = 0; i < 5; i++) chal[i] = 95;
+    check("decide: exactly 5% win 5/5 switches",
+          bood_decide_kernel(def, chal, 5, 5), 1);
+    double chal3n[3] = { 94, 120, 94 };
+    double def3[3] = { 100, 100, 100 };
+    check("decide: n=3, 6% win 2/3 switches",
+          bood_decide_kernel(def3, chal3n, 3, 5), 1);
+    double chal3b[3] = { 94, 120, 120 };
+    check("decide: n=3, median loss keeps",
+          bood_decide_kernel(def3, chal3b, 3, 5), 0);
+    check_close("median even count", bood_median((double[]){1, 2, 3, 4}, 4),
+                2.5, 1e-9);
+#endif /* decide helpers are x86+AVX2 (calibration) */
+
+    /* ---- slot defaults from the table ---- */
     int mask_all = (1 << BK_AVX2) | (1 << BK_BW) | (1 << BK_VNNI);
-    double t[4] = { 0, 130, 91, 100 }; /* vnni=100 default */
-    check("margin: bw 9% faster keeps vnni",
-          bood_pick_kernel(mask_all, t, 0, 10), BK_VNNI);
-    t[BK_BW] = 89;
-    check("margin: bw 11% faster switches to bw",
-          bood_pick_kernel(mask_all, t, 0, 10), BK_BW);
-    t[BK_BW] = 90;
-    check("margin: bw exactly 10% faster switches",
-          bood_pick_kernel(mask_all, t, 0, 10), BK_BW);
-    t[BK_BW] = 100; t[BK_AVX2] = 100;
-    check("margin: tie keeps vnni",
-          bood_pick_kernel(mask_all, t, 0, 10), BK_VNNI);
-    t[BK_AVX2] = 80; t[BK_BW] = 95;
-    check("margin: avx2 20% faster switches to avx2",
-          bood_pick_kernel(mask_all, t, 0, 10), BK_AVX2);
-    t[BK_AVX2] = 95; /* fastest is bw at 95, only 5% faster */
-    check("margin: best only 5% faster keeps vnni",
-          bood_pick_kernel(mask_all, t, 0, 10), BK_VNNI);
-    check("no timings -> level-order default vnni",
-          bood_pick_kernel(mask_all, NULL, 0, 10), BK_VNNI);
+    for (int ti = 0; ti < 2; ti++) {
+        for (int ph = 0; ph < 2; ph++) {
+            char name[96];
+            snprintf(name, sizeof name, "slot default table [%d][%d]",
+                     ti, ph);
+            check(name, bood_slot_default(mask_all, ti, ph),
+                  bood_default_kernel_table[ti][ph]);
+            int entry = bood_default_kernel_table[ti][ph];
+            int mask_ex = mask_all & ~(1 << entry);
+            snprintf(name, sizeof name, "slot default fallback [%d][%d]",
+                     ti, ph);
+            check(name, bood_slot_default(mask_ex, ti, ph),
+                  bood_best_candidate(mask_ex));
+        }
+    }
 
-    /* level-2 mask {bw, avx2}: default is bw */
-    int mask2 = (1 << BK_AVX2) | (1 << BK_BW);
-    t[BK_AVX2] = 85; t[BK_BW] = 100; t[BK_VNNI] = 1; /* vnni ignored */
-    check("level2: avx2 15% faster switches to avx2",
-          bood_pick_kernel(mask2, t, 0, 10), BK_AVX2);
-    t[BK_AVX2] = 95;
-    check("level2: avx2 5% faster keeps bw",
-          bood_pick_kernel(mask2, t, 0, 10), BK_BW);
-    check("avx2-only mask -> avx2",
-          bood_pick_kernel(1 << BK_AVX2, t, 0, 10), BK_AVX2);
-    check("empty mask -> scalar",
-          bood_pick_kernel(0, t, 0, 10), BK_SCALAR);
-    check("empty mask + override -> scalar",
-          bood_pick_kernel(0, NULL, BK_VNNI, 10), BK_SCALAR);
+    /* ---- calibration-margin env parsing ---- */
+    check("margin env default is the constant",
+          bood_calib_margin_pct(), BOOD_CALIB_MARGIN_PCT);
+    setenv("BOOD_CALIB_MARGIN_PCT", "7", 1);
+    check("margin env override 7", bood_calib_margin_pct(), 7);
+    setenv("BOOD_CALIB_MARGIN_PCT", "junk", 1);
+    check("margin env garbage uses constant",
+          bood_calib_margin_pct(), BOOD_CALIB_MARGIN_PCT);
+    unsetenv("BOOD_CALIB_MARGIN_PCT");
 
     /* ---- overrides & clamping (pure helpers) ---- */
-    check("override bw available wins outright",
-          bood_pick_kernel(mask_all, NULL, BK_BW, 10), BK_BW);
-    check("override vnni clamped at level2 mask",
-          bood_pick_kernel(mask2, NULL, BK_VNNI, 10), BK_BW);
+    int mask2 = (1 << BK_AVX2) | (1 << BK_BW);
+    check("clamp want bw available", bood_clamp_kernel(mask_all, BK_BW),
+          BK_BW);
+    check("clamp want vnni clamped at level2 mask",
+          bood_clamp_kernel(mask2, BK_VNNI), BK_BW);
     check("clamp want bw, only avx2 compiled",
           bood_clamp_kernel(1 << BK_AVX2, BK_BW), BK_AVX2);
     check("clamp want vnni, empty mask",
@@ -123,37 +159,62 @@ int main(void) {
     check("parse empty", bood_kernel_from_name(""), -1);
     check("parse NULL", bood_kernel_from_name(NULL), -1);
 
-    /* ---- env-driven resolution (timing off) ---- */
-    int best3 = bood_best_candidate(bood_cand_mask(3));
-    int best2 = bood_best_candidate(bood_cand_mask(2));
-    int w[2][2];
-    for (int i = 0; i < 2; i++) for (int j = 0; j < 2; j++) w[i][j] = best3;
-    resolve_case("L3 no override", 3, NULL, NULL, (int (*)[2])w);
-    w[0][0] = w[1][0] = bood_clamp_kernel(bood_cand_mask(3), BK_BW);
-    resolve_case("L3 prefill=bw", 3, "bw", NULL, (int (*)[2])w);
-    for (int i = 0; i < 2; i++) for (int j = 0; j < 2; j++) w[i][j] = best3;
-    w[0][1] = w[1][1] = bood_clamp_kernel(bood_cand_mask(3), BK_AVX2);
-    resolve_case("L3 decode=avx2", 3, NULL, "avx2", (int (*)[2])w);
-    for (int i = 0; i < 2; i++) for (int j = 0; j < 2; j++) w[i][j] = best2;
-    w[0][1] = w[1][1] = bood_clamp_kernel(bood_cand_mask(2), BK_VNNI);
-    resolve_case("L2 decode=vnni (clamped)", 2, NULL, "vnni", (int (*)[2])w);
-    for (int i = 0; i < 2; i++) for (int j = 0; j < 2; j++) w[i][j] = best3;
-    resolve_case("L3 prefill=garbage ignored", 3, "garbage", NULL,
-                 (int (*)[2])w);
-    memset(w, BK_SCALAR, sizeof w);
-    resolve_case("L0 scalar", 0, "bw", "vnni", (int (*)[2])w);
-
-    /* ---- fp16 calibration scale round-trip ---- */
+    /* ---- absent-type stub model (no Q3_K tensors) ---- */
 #if defined(__x86_64__) && defined(__AVX2__)
-    uint16_t b1 = bood_fp16_from_f32(0.0123f);
-    check_close("fp16 0.0123 round-trip", rd_f16(&b1), 0.0123, 1e-4);
-    uint16_t b2 = bood_fp16_from_f32(1.0f);
-    check_close("fp16 1.0 round-trip", rd_f16(&b2), 1.0, 0.0);
-    uint16_t b3 = bood_fp16_from_f32(-2.5f);
-    check_close("fp16 -2.5 round-trip", rd_f16(&b3), -2.5, 0.0);
-    uint16_t b4 = bood_fp16_from_f32(0.0f);
-    check_close("fp16 0.0 round-trip", rd_f16(&b4), 0.0, 0.0);
+    {
+        static bood_tensor_t tensors[3];
+        static bood_model_t stub;
+        memset(&stub, 0, sizeof stub);
+        memset(tensors, 0, sizeof tensors);
+        strcpy(tensors[0].name, "blk.0.ffn_up.weight");
+        tensors[0].type = BOOD_GGML_Q2_K;
+        tensors[0].n_dims = 2;
+        tensors[0].dims[0] = 2560;
+        tensors[0].dims[1] = 9728;
+        strcpy(tensors[1].name, "blk.0.ffn_gate.weight");
+        tensors[1].type = BOOD_GGML_Q2_K;
+        tensors[1].n_dims = 2;
+        tensors[1].dims[0] = 2560;
+        tensors[1].dims[1] = 9728;
+        strcpy(tensors[2].name, "token_embd.weight");
+        tensors[2].type = BOOD_GGML_F16;
+        tensors[2].n_dims = 2;
+        tensors[2].dims[0] = 2560;
+        tensors[2].dims[1] = 151936;
+        stub.tensors = tensors;
+        stub.n_tensors = 3;
+        check("stub model has Q2_K", bood_model_has_type(&stub, BOOD_GGML_Q2_K), 1);
+        check("stub model lacks Q3_K", bood_model_has_type(&stub, BOOD_GGML_Q3_K), 0);
+        check("stub model calib tensor for Q3_K is NULL",
+              bood_calib_tensor_for(&stub, BOOD_GGML_Q3_K) == NULL, 1);
+        check("stub model prefers ffn_gate for Q2_K",
+              bood_calib_tensor_for(&stub, BOOD_GGML_Q2_K) == &tensors[1], 1);
+        /* resolving with the stub model but timing off (or a
+           scalar-only mask) must keep the slot defaults */
+        atomic_store(&bood_sel_state, 0);
+        bood_resolve_selection(&stub, 0, 1);
+        check("stub resolve L0 Q2 prefill scalar", bood_sel[0][0], BK_SCALAR);
+        check("stub resolve L0 Q3 decode scalar", bood_sel[1][1], BK_SCALAR);
+    }
 #endif
+
+    /* ---- env-driven resolution (timing off) ---- */
+    int w[2][2];
+    fill_defaults(3, w);
+    resolve_case("L3 no override", 3, NULL, NULL, w);
+    fill_defaults(3, w);
+    w[0][0] = w[1][0] = bood_clamp_kernel(bood_cand_mask(3), BK_BW);
+    resolve_case("L3 prefill=bw", 3, "bw", NULL, w);
+    fill_defaults(3, w);
+    w[0][1] = w[1][1] = bood_clamp_kernel(bood_cand_mask(3), BK_AVX2);
+    resolve_case("L3 decode=avx2", 3, NULL, "avx2", w);
+    fill_defaults(2, w);
+    w[0][1] = w[1][1] = bood_clamp_kernel(bood_cand_mask(2), BK_VNNI);
+    resolve_case("L2 decode=vnni (clamped)", 2, NULL, "vnni", w);
+    fill_defaults(3, w);
+    resolve_case("L3 prefill=garbage ignored", 3, "garbage", NULL, w);
+    memset(w, BK_SCALAR, sizeof w);
+    resolve_case("L0 scalar", 0, "bw", "vnni", w);
 
     if (failures) {
         printf("kernel_select_test: %d FAILURES\n", failures);

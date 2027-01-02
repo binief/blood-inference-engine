@@ -33,10 +33,13 @@ llama.cpp ~208; tg128 ~68 / ~68 / ~70 vs ~78. Q3_K is similar
 (pp768 ~87–101 vs ~405; tg128 ~52–59 vs ~58). Decode is at/near
 parity; the remaining prefill gap is compute-bound (larger prefill
 chunks were tested and rejected — 32 is optimal). Details in
-`docs/comparison-roadmap.md` addenda 4–7. Per-phase kernel choice
-(prefill/decode × Q2_K/Q3_K) is calibrated at model load with a
-10% switching margin (`BOOD_PREFILL_KERNEL`/`BOOD_DECODE_KERNEL`
-override; `BOOD_NO_CALIB=1` restores level-order dispatch).
+`docs/comparison-roadmap.md` addenda 4–8. Per-phase kernel choice
+(prefill/decode × Q2_K/Q3_K) is calibrated at model load on the
+model's own tensors: a challenger needs a >=5% median win
+(`BOOD_CALIB_MARGIN_PCT`) and >=4/5 paired reps over the slot
+default (measured defaults: prefill bw, decode vnni — see addendum
+8). `BOOD_PREFILL_KERNEL`/`BOOD_DECODE_KERNEL` override;
+`BOOD_NO_CALIB=1` restores the default table.
 
 How we got there: batched prefill in 32-token chunks (weights streamed
 once per chunk), an AVX-512-VNNI lane-per-row GEMM over a load-time
