@@ -272,6 +272,39 @@ float bood_fp16_to_f32(uint16_t h) {
     return f;
 #endif
 }
+#if defined(__x86_64__) && defined(__AVX2__)
+/* float -> fp16 bits, round-to-nearest-even (inverse of
+   bood_fp16_to_f32; used for calibration scale fields). */
+static uint16_t bood_fp16_from_f32(float f) {
+    uint32_t x;
+    memcpy(&x, &f, sizeof x);
+    uint32_t sign = (x >> 16) & 0x8000u;
+    int exp = (int)((x >> 23) & 0xffu) - 127 + 15;
+    uint32_t frac = x & 0x7fffffu;
+    if (exp >= 31) return (uint16_t)(sign | 0x7c00u); /* inf/nan */
+    if (exp <= 0) {
+        if (exp < -10) return (uint16_t)sign; /* underflow to zero */
+        frac |= 0x800000u;                     /* implicit leading 1 */
+        int shift = 14 - exp;
+        uint32_t m = frac >> shift;
+        uint32_t rem = frac & ((1u << shift) - 1u);
+        uint32_t half = 1u << (shift - 1);
+        if (rem > half || (rem == half && (m & 1u))) m++;
+        return (uint16_t)(sign | m);
+    }
+    uint32_t m = frac >> 13;
+    uint32_t rem = frac & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (m & 1u))) {
+        m++;
+        if (m == 0x400u) {
+            m = 0;
+            if (++exp >= 31) return (uint16_t)(sign | 0x7c00u);
+        }
+    }
+    return (uint16_t)(sign | ((uint32_t)exp << 10) | m);
+}
+#endif /* __x86_64__ && __AVX2__ (calibration helper) */
+
 static inline float rd_f16(const void *p) {
     uint16_t h; memcpy(&h, p, 2); return bood_fp16_to_f32(h);
 }
@@ -2823,82 +2856,7 @@ static void matmat_q3_k_bw(const bood_tensor_t *w, const float *x, float *y,
 }
 #endif /* AVX512F+BW */
 
-#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
-/* Prefill kernel choice at ISA level 3: measured wins trade by host
-   (512-bit maddubs throughput vs ymm vpdpbusd). Calibrate once per
-   type on first batched use with a synthetic gate-shaped tensor
-   (9728x2560, ntok=32, best of 3); the BW kernel wins only if >3%
-   faster,
-   otherwise the level-order default (VNNI) stands. BOOD_NO_CALIB=1
-   disables. Decode keeps level order (bandwidth-bound; the two
-   are within noise there). */
-typedef void (*bood_mm_fn)(const bood_tensor_t *, const float *, float *,
-                           uint32_t, int64_t, int64_t);
-static double bood_calib_mm(bood_mm_fn fn, const bood_tensor_t *w,
-                            const float *x, float *y, uint32_t ntok) {
-    double best = 1e300;
-    for (int i = 0; i < 3; i++) {
-        double t0 = quant_now_ns();
-        fn(w, x, y, ntok, (int64_t)w->dims[1], (int64_t)w->dims[0]);
-        double dt = quant_now_ns() - t0;
-        if (dt < best) best = dt;
-    }
-    return best;
-}
-static _Atomic int pick_q2_mm = -1, pick_q3_mm = -1; /* 3=VNNI, 2=BW */
-static int bood_pick_matmat_k(uint32_t type) {
-    _Atomic int *slot = (type == BOOD_GGML_Q2_K) ? &pick_q2_mm : &pick_q3_mm;
-    int v = atomic_load(slot);
-    if (v >= 0) return v;
-    int pick = 3;
-    if (!getenv("BOOD_NO_CALIB")) {
-        /* gate-shaped tensor: the small-hot-tensor ranking (pure
-           ALU throughput) does not always match full-model prefill
-           (streaming), so measure at a realistic shape. */
-        const int64_t ncol = 2560, nrow = 9728;
-        const uint32_t ntok = 32;
-        int64_t nb = ncol / 256;
-        size_t bytes = (size_t)nrow * (size_t)nb *
-                       (size_t)bood_ggml_type_size(type);
-        uint8_t *data = (uint8_t *)malloc(bytes);
-        float *x = (float *)malloc((size_t)ntok * (size_t)ncol * sizeof(float));
-        float *y = (float *)malloc((size_t)ntok * (size_t)nrow * sizeof(float));
-        if (data && x && y) {
-            uint32_t s = 2463534242u;
-            for (size_t i = 0; i < bytes; i++) {
-                s = s * 1664525u + 1013904223u;
-                data[i] = (uint8_t)(s >> 24);
-            }
-            for (size_t i = 0; i < (size_t)ntok * (size_t)ncol; i++) {
-                s = s * 1664525u + 1013904223u;
-                x[i] = ((int)((s >> 9) % 2000) - 1000) / 700.0f;
-            }
-            bood_tensor_t tw;
-            memset(&tw, 0, sizeof tw);
-            tw.type = type;
-            tw.dims[0] = (uint64_t)ncol;
-            tw.dims[1] = (uint64_t)nrow;
-            tw.data = data;
-            double tv, tb;
-            if (type == BOOD_GGML_Q2_K) {
-                tv = bood_calib_mm(matmat_q2_k_vnni, &tw, x, y, ntok);
-                tb = bood_calib_mm(matmat_q2_k_bw, &tw, x, y, ntok);
-            } else {
-                tv = bood_calib_mm(matmat_q3_k_vnni, &tw, x, y, ntok);
-                tb = bood_calib_mm(matmat_q3_k_bw, &tw, x, y, ntok);
-            }
-            if (tb < 0.97 * tv) pick = 2;
-            fprintf(stderr, "[bood] prefill calibration %s: vnni %.2f ms, "
-                            "bw %.2f ms -> %s\n",
-                    type == BOOD_GGML_Q2_K ? "Q2_K" : "Q3_K",
-                    tv / 1e6, tb / 1e6, pick == 2 ? "bw" : "vnni");
-        }
-        free(data); free(x); free(y);
-    }
-    atomic_store(slot, pick);
-    return pick;
-}
-#endif /* VNNI+BW calibration */
+
 
 /* ---- AVX2 tiled Q2_K/Q3_K matmat: same Q8_K activations and
   tile-4 register structure as the VNNI/BW paths, dot via
@@ -3262,6 +3220,398 @@ static void matvec_bf16_avx(const bood_tensor_t *w, const float *x, float *y,
     }
 }
 #endif /* __AVX2__ */
+
+/* ---- Per-phase Q2_K/Q3_K kernel selection ----
+   Prefill (batched matmat) and decode (matvec) can favor different
+   kernels per quant type and per host (e.g. on some Xeons the
+   512-bit maddubs BW prefill beats the 256-bit vpdpbusd VNNI
+   prefill, while AVX2 decode beats both). The choice is resolved
+   once per process at model load (bood_calibrate_kernels, called
+   from bood_model_load, before any timed region):
+     candidates = compiled kernels whose ISA level the (possibly
+       BOOD_ISA-capped) CPU meets: level 3 {vnni,bw,avx2},
+       level 2 {bw,avx2}, level 1 {avx2}, level 0 {} (scalar path).
+       The candidate set is the same for all four (type, phase)
+       slots: the compile guards are symmetric across Q2_K/Q3_K
+       and across the matmat/matvec variants (see dispatch sites).
+     default = first candidate in level order (vnni > bw > avx2).
+     calibration (unless BOOD_NO_CALIB is set, any value — the
+       historical parse): a candidate replaces the default only if
+       its best time beats the default's by at least
+       BOOD_CALIB_MARGIN_PCT percent (constant below; env
+       BOOD_CALIB_MARGIN_PCT overrides it).
+     BOOD_PREFILL_KERNEL / BOOD_DECODE_KERNEL (avx2|bw|avx512|vnni)
+       override calibration for that phase (both types); an
+       unavailable request clamps to the best available candidate
+       with a warning.
+   Precedence: per-phase override > calibrated > level-order.
+   Dispatch falls back to the level-order default when selection
+   has not been resolved (direct library/tool callers that never
+   load a model through bood_model_load). */
+
+#ifndef BOOD_CALIB_MARGIN_PCT
+#define BOOD_CALIB_MARGIN_PCT 10
+#endif
+
+#define BK_SCALAR 0
+#define BK_AVX2   1
+#define BK_BW     2
+#define BK_VNNI   3
+
+/* candidate mask for a CPU ISA level: bit (1<<level) per kernel,
+   gated by the same compile guards as the dispatch sites. */
+static int bood_cand_mask(int level) {
+    int m = 0;
+#if defined(__AVX2__)
+    if (level >= 1) m |= 1 << BK_AVX2;
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+    if (level >= 2) m |= 1 << BK_BW;
+#endif
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
+    if (level >= 3) m |= 1 << BK_VNNI;
+#endif
+#endif
+    (void)level;
+    return m;
+}
+
+static int bood_best_candidate(int mask) {
+    if (mask & (1 << BK_VNNI)) return BK_VNNI;
+    if (mask & (1 << BK_BW)) return BK_BW;
+    if (mask & (1 << BK_AVX2)) return BK_AVX2;
+    return BK_SCALAR;
+}
+
+/* requested kernel clamped to the best available candidate */
+static int bood_clamp_kernel(int mask, int want) {
+    if (want >= BK_AVX2 && want <= BK_VNNI && (mask & (1 << want)))
+        return want;
+    return bood_best_candidate(mask);
+}
+
+/* env override name -> kernel id; -1 = unset/unknown */
+static int bood_kernel_from_name(const char *s) {
+    if (!s || !*s) return -1;
+    if (!strcmp(s, "avx2")) return BK_AVX2;
+    if (!strcmp(s, "bw") || !strcmp(s, "avx512")) return BK_BW;
+    if (!strcmp(s, "vnni")) return BK_VNNI;
+    return -1;
+}
+
+static const char *bood_kernel_name(int k) {
+    switch (k) {
+    case BK_VNNI: return "vnni";
+    case BK_BW:   return "bw";
+    case BK_AVX2: return "avx2";
+    default:      return "scalar";
+    }
+}
+
+/* Pure choice rule (unit-tested with stub timings in
+   tools/kernel_select_test.c): times[l] is the best measured ms
+   for level l (only candidate bits are read; NULL = uncalibrated).
+   An override (>0) wins via clamp. Otherwise the level-order
+   default stands unless the fastest candidate beats it by at
+   least margin_pct percent. Ties keep the default. */
+static int bood_pick_kernel(int mask, const double *times,
+                            int override, int margin_pct) {
+    if (override >= BK_AVX2 && override <= BK_VNNI)
+        return bood_clamp_kernel(mask, override);
+    int def = bood_best_candidate(mask);
+    if (!times || def == BK_SCALAR) return def;
+    int best = def;
+    double bt = times[def];
+    for (int l = BK_AVX2; l <= BK_VNNI; l++) {
+        if ((mask & (1 << l)) && times[l] < bt) { best = l; bt = times[l]; }
+    }
+    if (best != def &&
+        bt <= times[def] * (100.0 - (double)margin_pct) / 100.0)
+        return best;
+    return def;
+}
+
+static int bood_calib_margin_pct(void) {
+    const char *e = getenv("BOOD_CALIB_MARGIN_PCT");
+    if (e && *e) {
+        char *end = NULL;
+        long v = strtol(e, &end, 10);
+        if (end != e && v >= 0 && v <= 90) return (int)v;
+        fprintf(stderr, "[bood] warning: ignoring invalid "
+                        "BOOD_CALIB_MARGIN_PCT='%s' (want 0..90)\n", e);
+    }
+    return BOOD_CALIB_MARGIN_PCT;
+}
+
+/* resolved selection: [type][phase]; type 0=Q2_K, 1=Q3_K;
+   phase 0=prefill, 1=decode. Values are BK_* levels. */
+static _Atomic int bood_sel_state; /* 0 unresolved, 1 resolving, 2 resolved */
+static int bood_sel[2][2];
+
+#if defined(__AVX2__)
+static int bood_selected_kernel(int type_idx, int phase) {
+    if (atomic_load(&bood_sel_state) == 2)
+        return bood_sel[type_idx][phase];
+    /* unresolved: level-order default for this CPU/build */
+    return bood_best_candidate(bood_cand_mask(bood_isa_level()));
+}
+
+static int bood_kernel_prefill(uint32_t type) {
+    return bood_selected_kernel(type == BOOD_GGML_Q2_K ? 0 : 1, 0);
+}
+
+static int bood_kernel_decode(uint32_t type) {
+    return bood_selected_kernel(type == BOOD_GGML_Q2_K ? 0 : 1, 1);
+}
+#endif /* __AVX2__ (dispatch getters) */
+
+#if defined(__x86_64__) && defined(__AVX2__)
+typedef void (*bood_mm_fn)(const bood_tensor_t *, const float *, float *,
+                           uint32_t, int64_t, int64_t);
+typedef void (*bood_mv_fn)(const bood_tensor_t *, const float *, float *,
+                           int64_t, int64_t);
+
+static bood_mm_fn bood_mm_kernel_for(uint32_t type, int level) {
+    switch (level) {
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
+    case BK_VNNI:
+        return type == BOOD_GGML_Q2_K ? matmat_q2_k_vnni : matmat_q3_k_vnni;
+#endif
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+    case BK_BW:
+        return type == BOOD_GGML_Q2_K ? matmat_q2_k_bw : matmat_q3_k_bw;
+#endif
+    case BK_AVX2:
+        return type == BOOD_GGML_Q2_K ? matmat_q2_k_avx2t4 : matmat_q3_k_avx2t4;
+    default:
+        return NULL;
+    }
+}
+
+static bood_mv_fn bood_mv_kernel_for(uint32_t type, int level) {
+    switch (level) {
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
+    case BK_VNNI:
+        return type == BOOD_GGML_Q2_K ? matvec_q2_k_vnni : matvec_q3_k_vnni;
+#endif
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+    case BK_BW:
+        return type == BOOD_GGML_Q2_K ? matvec_q2_k_bw : matvec_q3_k_bw;
+#endif
+    case BK_AVX2:
+        return type == BOOD_GGML_Q2_K ? matvec_q2_k_avx2 : matvec_q3_k_avx2;
+    default:
+        return NULL;
+    }
+}
+
+/* best of 5 runs in ms, first run discarded as warm-up */
+static double bood_time_mm(bood_mm_fn fn, const bood_tensor_t *w,
+                           const float *x, float *y, uint32_t ntok) {
+    int64_t nrow = (int64_t)w->dims[1], ncol = (int64_t)w->dims[0];
+    fn(w, x, y, ntok, nrow, ncol);
+    double best = 1e300;
+    for (int i = 0; i < 5; i++) {
+        double t0 = quant_now_ns();
+        fn(w, x, y, ntok, nrow, ncol);
+        double dt = quant_now_ns() - t0;
+        if (dt < best) best = dt;
+    }
+    return best / 1e6;
+}
+
+static double bood_time_mv(bood_mv_fn fn, const bood_tensor_t *w,
+                           const float *x, float *y) {
+    int64_t nrow = (int64_t)w->dims[1], ncol = (int64_t)w->dims[0];
+    fn(w, x, y, nrow, ncol);
+    double best = 1e300;
+    for (int i = 0; i < 5; i++) {
+        double t0 = quant_now_ns();
+        fn(w, x, y, nrow, ncol);
+        double dt = quant_now_ns() - t0;
+        if (dt < best) best = dt;
+    }
+    return best / 1e6;
+}
+
+/* Gate-shaped calibration tensor (9728x2560), one per type (block
+   sizes differ: Q2_K 84, Q3_K 110), shared by both phases: prefill
+   times ntok=32 through matmat, decode through matvec. Block
+   payload bytes are pseudo-random, but every block's fp16 scale
+   fields are pinned to 0.0123 (Q2_K d@80 + dmin@82; Q3_K d@108)
+   via bood_fp16_from_f32 so dequantized values stay finite and
+   normal — random scale bit patterns can be NaN/Inf/subnormal
+   and distort timings. The encoding round-trip is checked in
+   tools/kernel_select_test.c. */
+static int bood_calib_build(uint32_t type, bood_tensor_t *tw,
+                            uint8_t **data_out, float **xmm_out,
+                            float **xmv_out, float **y_out) {
+    const int64_t ncol = 2560, nrow = 9728;
+    const uint32_t ntok = 32;
+    int64_t nb = ncol / 256;
+    int bsz = bood_ggml_type_size(type);
+    size_t bytes = (size_t)nrow * (size_t)nb * (size_t)bsz;
+    uint8_t *data = (uint8_t *)malloc(bytes);
+    float *xmm = (float *)malloc((size_t)ntok * (size_t)ncol * sizeof(float));
+    float *xmv = (float *)malloc((size_t)ncol * sizeof(float));
+    float *y = (float *)malloc((size_t)ntok * (size_t)nrow * sizeof(float));
+    if (!data || !xmm || !xmv || !y) {
+        free(data); free(xmm); free(xmv); free(y);
+        return -1;
+    }
+    uint32_t s = 2463534242u;
+    for (size_t i = 0; i < bytes; i++) {
+        s = s * 1664525u + 1013904223u;
+        data[i] = (uint8_t)(s >> 24);
+    }
+    uint16_t sbits = bood_fp16_from_f32(0.0123f);
+    for (int64_t b = 0; b < nrow * nb; b++) {
+        uint8_t *blk = data + (size_t)b * (size_t)bsz;
+        if (type == BOOD_GGML_Q2_K) {
+            memcpy(blk + 80, &sbits, 2);
+            memcpy(blk + 82, &sbits, 2);
+        } else {
+            memcpy(blk + 108, &sbits, 2);
+        }
+    }
+    for (size_t i = 0; i < (size_t)ntok * (size_t)ncol; i++) {
+        s = s * 1664525u + 1013904223u;
+        xmm[i] = ((int)((s >> 9) % 2000) - 1000) / 700.0f;
+    }
+    for (int64_t i = 0; i < ncol; i++) {
+        s = s * 1664525u + 1013904223u;
+        xmv[i] = ((int)((s >> 9) % 2000) - 1000) / 700.0f;
+    }
+    memset(tw, 0, sizeof *tw);
+    tw->type = type;
+    tw->dims[0] = (uint64_t)ncol;
+    tw->dims[1] = (uint64_t)nrow;
+    tw->data = data;
+    *data_out = data;
+    *xmm_out = xmm;
+    *xmv_out = xmv;
+    *y_out = y;
+    return 0;
+}
+
+static void bood_log_calib(uint32_t type, int phase, int mask,
+                           const double *times, int pick, int margin) {
+    char buf[256];
+    int n = snprintf(buf, sizeof buf, "[bood] calib %s %s:",
+                     type == BOOD_GGML_Q2_K ? "Q2_K" : "Q3_K",
+                     phase == 0 ? "prefill" : "decode");
+    if (n < 0) n = 0;
+    for (int l = BK_VNNI; l >= BK_AVX2; l--) {
+        if (!(mask & (1 << l))) continue;
+        if (n > (int)sizeof buf - 40) break;
+        int w = snprintf(buf + n, sizeof buf - (size_t)n, " %s %.1f ms",
+                         bood_kernel_name(l), times[l]);
+        if (w > 0) n += w;
+    }
+    if (n <= (int)sizeof buf - 40) {
+        int w = snprintf(buf + n, sizeof buf - (size_t)n, " -> %s (margin %d%%)",
+                         bood_kernel_name(pick), margin);
+        if (w > 0) n += w;
+    }
+    fprintf(stderr, "%s\n", buf);
+}
+#endif /* calibration timing (x86 + AVX2 kernels compiled) */
+
+/* Resolve all four (type, phase) selections for a CPU ISA level.
+   do_calib=0 skips timing (level-order defaults + overrides). */
+static void bood_resolve_selection(int level, int do_calib) {
+    int mask = bood_cand_mask(level);
+    int margin = bood_calib_margin_pct();
+    const char *pre_e = getenv("BOOD_PREFILL_KERNEL");
+    const char *dec_e = getenv("BOOD_DECODE_KERNEL");
+    int ovr[2] = { bood_kernel_from_name(pre_e),
+                   bood_kernel_from_name(dec_e) };
+    if (pre_e && *pre_e && ovr[0] < 0)
+        fprintf(stderr, "[bood] warning: ignoring invalid "
+                        "BOOD_PREFILL_KERNEL='%s' (want avx2|bw|avx512|vnni)\n",
+                pre_e);
+    if (dec_e && *dec_e && ovr[1] < 0)
+        fprintf(stderr, "[bood] warning: ignoring invalid "
+                        "BOOD_DECODE_KERNEL='%s' (want avx2|bw|avx512|vnni)\n",
+                dec_e);
+    double times[2][2][4];
+    int have[2] = { 0, 0 };
+#if defined(__x86_64__) && defined(__AVX2__)
+    static const uint32_t types[2] = { BOOD_GGML_Q2_K, BOOD_GGML_Q3_K };
+    if (do_calib && mask) {
+        for (int ti = 0; ti < 2; ti++) {
+            bood_tensor_t tw;
+            uint8_t *data = NULL;
+            float *xmm = NULL, *xmv = NULL, *y = NULL;
+            if (bood_calib_build(types[ti], &tw, &data, &xmm, &xmv, &y) != 0)
+                continue;
+            for (int ph = 0; ph < 2; ph++) {
+                double tt[4] = { 0, 0, 0, 0 };
+                for (int l = BK_AVX2; l <= BK_VNNI; l++) {
+                    if (!(mask & (1 << l))) continue;
+                    if (ph == 0) {
+                        bood_mm_fn fn = bood_mm_kernel_for(types[ti], l);
+                        tt[l] = fn ? bood_time_mm(fn, &tw, xmm, y, 32) : 1e300;
+                    } else {
+                        bood_mv_fn fn = bood_mv_kernel_for(types[ti], l);
+                        tt[l] = fn ? bood_time_mv(fn, &tw, xmv, y) : 1e300;
+                    }
+                }
+                for (int l = 0; l < 4; l++) times[ti][ph][l] = tt[l];
+                bood_log_calib(types[ti], ph, mask, tt,
+                               bood_pick_kernel(mask, tt, 0, margin), margin);
+            }
+            free(data); free(xmm); free(xmv); free(y);
+            have[ti] = 1;
+        }
+    }
+#else
+    (void)do_calib;
+#endif
+    for (int ti = 0; ti < 2; ti++) {
+        for (int ph = 0; ph < 2; ph++) {
+            int sel;
+            if (ovr[ph] >= BK_AVX2) {
+                sel = bood_clamp_kernel(mask, ovr[ph]);
+                if (sel != ovr[ph])
+                    fprintf(stderr, "[bood] warning: BOOD_%s_KERNEL=%s "
+                                    "unavailable (ISA level %d); using %s\n",
+                            ph == 0 ? "PREFILL" : "DECODE",
+                            bood_kernel_name(ovr[ph]), level,
+                            bood_kernel_name(sel));
+            } else {
+                sel = bood_pick_kernel(mask, have[ti] ? times[ti][ph] : NULL,
+                                       0, margin);
+            }
+            bood_sel[ti][ph] = sel;
+        }
+    }
+    if (level >= 1 || ovr[0] >= BK_AVX2 || ovr[1] >= BK_AVX2 ||
+        (pre_e && *pre_e) || (dec_e && *dec_e))
+        fprintf(stderr, "[bood] kernels: Q2_K prefill=%s decode=%s | "
+                        "Q3_K prefill=%s decode=%s\n",
+                bood_kernel_name(bood_sel[0][0]),
+                bood_kernel_name(bood_sel[0][1]),
+                bood_kernel_name(bood_sel[1][0]),
+                bood_kernel_name(bood_sel[1][1]));
+}
+
+/* Resolve kernel selection once per process; called at model load
+   (bood_model_load) so calibration never runs inside a timed
+   prefill/decode region. Thread-safe: the CAS winner resolves,
+   concurrent callers spin until the result publishes. During
+   resolution, dispatch getters see the level-order default. */
+void bood_calibrate_kernels(void) {
+    int expected = 0;
+    if (!atomic_compare_exchange_strong(&bood_sel_state, &expected, 1)) {
+        while (atomic_load(&bood_sel_state) != 2) {
+            /* another thread is resolving */
+        }
+        return;
+    }
+    /* presence-based, matching the historical BOOD_NO_CALIB parse */
+    bood_resolve_selection(bood_isa_level(), getenv("BOOD_NO_CALIB") == NULL);
+    atomic_store(&bood_sel_state, 2);
+}
 
 #if defined(__AVX2__) && defined(__FMA__)
 static void matvec_f32_avx(const bood_tensor_t *w, const float *x, float *y,
@@ -4420,28 +4770,28 @@ void bood_matmat(const bood_tensor_t *w, const float *x, float *y,
             case BOOD_GGML_Q5_K: matmat_q5_k(w, xc, yc, chunk, nrow, ncol); break;
 #if defined(__AVX2__)
             case BOOD_GGML_Q2_K: {
-                int isa = bood_isa_level();
+                int sel = bood_kernel_prefill(BOOD_GGML_Q2_K);
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
-                if (isa >= 3 && bood_pick_matmat_k(BOOD_GGML_Q2_K) >= 3) {
-                    matmat_q2_k_vnni(w, xc, yc, chunk, nrow, ncol); break;
-                }
+                if (sel >= BK_VNNI) { matmat_q2_k_vnni(w, xc, yc, chunk, nrow, ncol); break; }
 #endif
 #if defined(__AVX512F__) && defined(__AVX512BW__)
-                if (isa >= 2) { matmat_q2_k_bw(w, xc, yc, chunk, nrow, ncol); break; }
+                if (sel == BK_BW) { matmat_q2_k_bw(w, xc, yc, chunk, nrow, ncol); break; }
 #endif
-                matmat_q2_k_avx2t4(w, xc, yc, chunk, nrow, ncol); break;
+                if (sel == BK_AVX2) { matmat_q2_k_avx2t4(w, xc, yc, chunk, nrow, ncol); break; }
+                /* sel==scalar unreachable here: the batched gate above
+                   already required isa>=1, i.e. a non-empty candidate set */
+                break;
             }
             case BOOD_GGML_Q3_K: {
-                int isa = bood_isa_level();
+                int sel = bood_kernel_prefill(BOOD_GGML_Q3_K);
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
-                if (isa >= 3 && bood_pick_matmat_k(BOOD_GGML_Q3_K) >= 3) {
-                    matmat_q3_k_vnni(w, xc, yc, chunk, nrow, ncol); break;
-                }
+                if (sel >= BK_VNNI) { matmat_q3_k_vnni(w, xc, yc, chunk, nrow, ncol); break; }
 #endif
 #if defined(__AVX512F__) && defined(__AVX512BW__)
-                if (isa >= 2) { matmat_q3_k_bw(w, xc, yc, chunk, nrow, ncol); break; }
+                if (sel == BK_BW) { matmat_q3_k_bw(w, xc, yc, chunk, nrow, ncol); break; }
 #endif
-                matmat_q3_k_avx2t4(w, xc, yc, chunk, nrow, ncol); break;
+                if (sel == BK_AVX2) { matmat_q3_k_avx2t4(w, xc, yc, chunk, nrow, ncol); break; }
+                break; /* sel==scalar: unreachable, see Q2_K case */
             }
 #endif
             default:             matmat_q6_k(w, xc, yc, chunk, nrow, ncol); break;
@@ -4631,28 +4981,28 @@ void bood_matvec(const bood_tensor_t *w, const float *x, float *y) {
 #if defined(__AVX2__)
     case BOOD_GGML_Q2_K:
         if (ncol % 256 == 0) {
-            int isa = bood_isa_level();
+            int sel = bood_kernel_decode(BOOD_GGML_Q2_K);
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
-            if (isa >= 3) { matvec_q2_k_vnni(w, x, y, nrow, ncol); return; }
+            if (sel >= BK_VNNI) { matvec_q2_k_vnni(w, x, y, nrow, ncol); return; }
 #endif
 #if defined(__AVX512F__) && defined(__AVX512BW__)
-            if (isa >= 2) { matvec_q2_k_bw(w, x, y, nrow, ncol); return; }
+            if (sel == BK_BW) { matvec_q2_k_bw(w, x, y, nrow, ncol); return; }
 #endif
-            if (isa >= 1) { matvec_q2_k_avx2(w, x, y, nrow, ncol); return; }
-            break; /* scalar-level CPU: fall through to matvec_scalar */
+            if (sel == BK_AVX2) { matvec_q2_k_avx2(w, x, y, nrow, ncol); return; }
+            break; /* scalar selection: fall through to matvec_scalar */
         }
         break;
     case BOOD_GGML_Q3_K:
         if (ncol % 256 == 0) {
-            int isa = bood_isa_level();
+            int sel = bood_kernel_decode(BOOD_GGML_Q3_K);
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
-            if (isa >= 3) { matvec_q3_k_vnni(w, x, y, nrow, ncol); return; }
+            if (sel >= BK_VNNI) { matvec_q3_k_vnni(w, x, y, nrow, ncol); return; }
 #endif
 #if defined(__AVX512F__) && defined(__AVX512BW__)
-            if (isa >= 2) { matvec_q3_k_bw(w, x, y, nrow, ncol); return; }
+            if (sel == BK_BW) { matvec_q3_k_bw(w, x, y, nrow, ncol); return; }
 #endif
-            if (isa >= 1) { matvec_q3_k_avx2(w, x, y, nrow, ncol); return; }
-            break; /* scalar-level CPU: fall through to matvec_scalar */
+            if (sel == BK_AVX2) { matvec_q3_k_avx2(w, x, y, nrow, ncol); return; }
+            break; /* scalar selection: fall through to matvec_scalar */
         }
         break;
 #endif

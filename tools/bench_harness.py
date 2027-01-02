@@ -84,6 +84,21 @@ _BLOOD_RE = re.compile(
 _ISA_RE = re.compile(r"effective ISA level (\d+)")
 _DETECTED_RE = re.compile(r"ISA detected level (\d+)")
 ISA_LEVELS = {"avx2": 1, "avx512": 2, "vnni": 3}
+_KERNELS_RE = re.compile(
+    r"kernels: Q2_K prefill=(\w+) decode=(\w+) \| "
+    r"Q3_K prefill=(\w+) decode=(\w+)")
+_KLEVEL = {"scalar": 0, "avx2": 1, "bw": 2, "vnni": 3}
+
+
+def model_kquant(model):
+    """Q2_K/Q3_K from the model filename, or None (kernel fields
+    in the JSON are then left null; validity uses ISA only)."""
+    b = os.path.basename(model).lower()
+    if "q2_k" in b:
+        return "Q2_K"
+    if "q3_k" in b:
+        return "Q3_K"
+    return None
 
 
 def run_blood_once(bood, model, ids, gen, threads, isa):
@@ -103,9 +118,14 @@ def run_blood_once(bood, model, ids, gen, threads, isa):
         raise RuntimeError(f"could not parse blood bench output:\n{text[-2000:]}")
     mi = _ISA_RE.search(text)
     md = _DETECTED_RE.search(text)
+    mk = _KERNELS_RE.search(text)
+    kernels = None
+    if mk:
+        kernels = {"Q2_K": {"prefill": mk.group(1), "decode": mk.group(2)},
+                   "Q3_K": {"prefill": mk.group(3), "decode": mk.group(4)}}
     return (float(m.group(1)), float(m.group(2)),
             (int(mi.group(1)) if mi else None),
-            (int(md.group(1)) if md else None))
+            (int(md.group(1)) if md else None), kernels)
 
 
 def run_llama_once(llama_bench, model, pp, gen, threads):
@@ -155,18 +175,20 @@ def main():
         # Interleave: reps are the outer loop, ISAs (and llama.cpp,
         # if given) run inside each rep, so host drift affects
         # every configuration about equally.
-        acc = {isa: {"pres": [], "decs": [], "eff": None, "det": None}
+        acc = {isa: {"pres": [], "decs": [], "eff": None, "det": None,
+                     "kernels": None}
                for isa in isas}
         llama_pres, llama_decs = [], []
         for _rep in range(args.reps):
             for isa in isas:
-                p, d, e, det = run_blood_once(
+                p, d, e, det, kern = run_blood_once(
                     args.bood, model, ids, args.gen, args.threads, isa)
                 a = acc[isa]
                 a["pres"].append(p)
                 a["decs"].append(d)
                 a["eff"] = e
                 a["det"] = det
+                a["kernels"] = kern
                 if det is not None:
                     blood_detected = det
             if args.llama:
@@ -178,10 +200,21 @@ def main():
             a = acc[isa]
             want = ISA_LEVELS.get(isa)
             valid = want is not None and a["eff"] == want
+            kern = (a["kernels"] or {}).get(model_kquant(model))
+            kernel_bad = False
+            if kern and want is not None:
+                kp = _KLEVEL.get(kern["prefill"], -1)
+                kd = _KLEVEL.get(kern["decode"], -1)
+                kernel_bad = (kp < 0 or kd < 0 or kp > want or kd > want
+                              or (want >= 1 and (kp == 0 or kd == 0)))
+                if kernel_bad:
+                    valid = False
             results.append({
                 "model": model, "engine": "blood",
                 "isa_requested": isa, "isa_detected": a["det"],
                 "isa_effective": a["eff"], "valid": valid,
+                "kernel_prefill": kern["prefill"] if kern else None,
+                "kernel_decode": kern["decode"] if kern else None,
                 "prefill_tok_s_median": median(a["pres"]),
                 "decode_tok_s_median": median(a["decs"]),
                 "prefill_runs": a["pres"], "decode_runs": a["decs"],
@@ -190,10 +223,15 @@ def main():
                   f"pp{args.pp}={median(a['pres']):.1f} "
                   f"tg={median(a['decs']):.1f} tok/s")
             if not valid:
+                extra = ""
+                if kernel_bad:
+                    extra = (f" kernels prefill={kern['prefill']} "
+                             f"decode={kern['decode']} inconsistent "
+                             f"with requested level {want};")
                 print(f"warning: blood ISA={isa} requested level "
                       f"{want}, effective level {a['eff']} "
-                      f"(detected {a['det']}); row kept in JSON but "
-                      f"marked invalid")
+                      f"(detected {a['det']});{extra} row kept in "
+                      f"JSON but marked invalid")
         if args.llama:
             results.append({
                 "model": model, "engine": "llama.cpp",
