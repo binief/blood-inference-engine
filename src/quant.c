@@ -65,6 +65,37 @@ void bood_quant_prof(double *act_s, double *batch_s,
    kernel families still select at compile time; when the build
    targets a higher level than the CPU has we warn once rather than
    misrouting silently. */
+/* Pure leaf->level mapping (unit-tested by tools/isa_test.c with
+   synthetic CPUID values). Bits: leaf1 ECX: OSXSAVE=27, AVX=28
+   (bit 5 is VMX — NOT AVX2; cloud VMs often hide VMX, and gating
+   AVX2 on it silently demotes those hosts to scalar). Leaf7.0
+   EBX: AVX2=5, AVX512F=16, AVX512BW=30, AVX512VL=31. Leaf7.0 ECX:
+   AVX512VNNI=11. XCR0 must cover xmm+ymm (bits 1,2) for level>=1
+   and additionally opmask/zmm-hi256/hi16-zmm (bits 5,6,7) for
+   level>=2 — otherwise the OS would fault on 512-bit state. */
+static int bood_isa_from_leaves(unsigned int leaf1_ecx,
+                                unsigned long long xcr0,
+                                unsigned int maxleaf,
+                                unsigned int leaf7_ebx,
+                                unsigned int leaf7_ecx) {
+    int osxsave = (int)((leaf1_ecx >> 27) & 1u);
+    int avx = (int)((leaf1_ecx >> 28) & 1u);
+    int avx2 = (int)((leaf7_ebx >> 5) & 1u);
+    int level = 0;
+    if (osxsave && avx && avx2 && maxleaf >= 7 &&
+        ((xcr0 & 0x6ull) == 0x6ull))
+        level = 1; /* AVX2 + OS ymm state */
+    if (level >= 1 && ((xcr0 & 0xe6ull) == 0xe6ull)) {
+        int f512 = (int)((leaf7_ebx >> 16) & 1u);
+        int bw = (int)((leaf7_ebx >> 30) & 1u);
+        int vl = (int)((leaf7_ebx >> 31) & 1u);
+        int vnni = (int)((leaf7_ecx >> 11) & 1u);
+        if (f512 && bw) level = 2;
+        if (f512 && bw && vl && vnni) level = 3;
+    }
+    return level;
+}
+
 #if defined(__x86_64__)
 #include <cpuid.h>
 static int bood_detect_isa(void) {
@@ -77,22 +108,13 @@ static int bood_detect_isa(void) {
         __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
         xcr0 = (unsigned long long)lo | ((unsigned long long)hi << 32);
     }
-    int level = 0;
-    if (osxsave && ((ecx >> 28) & 1u) && ((ecx >> 5) & 1u) &&
-        ((xcr0 & 0x6ull) == 0x6ull))
-        level = 1; /* AVX2 + OS ymm state */
-    if (level >= 1 && __get_cpuid_max(0, NULL) >= 7 &&
-        ((xcr0 & 0xe6ull) == 0xe6ull)) {
-        unsigned int a7, b7, c7, d7;
+    unsigned int maxleaf = __get_cpuid_max(0, NULL);
+    unsigned int b7 = 0, c7 = 0;
+    if (maxleaf >= 7) {
+        unsigned int a7, d7;
         __cpuid_count(7, 0, a7, b7, c7, d7);
-        int f512 = (int)((b7 >> 16) & 1u);
-        int bw = (int)((b7 >> 30) & 1u);
-        int vl = (int)((b7 >> 31) & 1u);
-        int vnni = (int)((c7 >> 11) & 1u);
-        if (f512 && bw) level = 2;
-        if (f512 && bw && vl && vnni) level = 3;
     }
-    return level;
+    return bood_isa_from_leaves(ecx, xcr0, maxleaf, b7, c7);
 }
 #endif
 
@@ -2798,6 +2820,83 @@ static void matmat_q3_k_bw(const bood_tensor_t *w, const float *x, float *y,
 }
 #endif /* AVX512F+BW */
 
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
+/* Prefill kernel choice at ISA level 3: measured wins trade by host
+   (512-bit maddubs throughput vs ymm vpdpbusd). Calibrate once per
+   type on first batched use with a synthetic gate-shaped tensor
+   (9728x2560, ntok=32, best of 3); the BW kernel wins only if >3%
+   faster,
+   otherwise the level-order default (VNNI) stands. BOOD_NO_CALIB=1
+   disables. Decode keeps level order (bandwidth-bound; the two
+   are within noise there). */
+typedef void (*bood_mm_fn)(const bood_tensor_t *, const float *, float *,
+                           uint32_t, int64_t, int64_t);
+static double bood_calib_mm(bood_mm_fn fn, const bood_tensor_t *w,
+                            const float *x, float *y, uint32_t ntok) {
+    double best = 1e300;
+    for (int i = 0; i < 3; i++) {
+        double t0 = quant_now_ns();
+        fn(w, x, y, ntok, (int64_t)w->dims[1], (int64_t)w->dims[0]);
+        double dt = quant_now_ns() - t0;
+        if (dt < best) best = dt;
+    }
+    return best;
+}
+static _Atomic int pick_q2_mm = -1, pick_q3_mm = -1; /* 3=VNNI, 2=BW */
+static int bood_pick_matmat_k(uint32_t type) {
+    _Atomic int *slot = (type == BOOD_GGML_Q2_K) ? &pick_q2_mm : &pick_q3_mm;
+    int v = atomic_load(slot);
+    if (v >= 0) return v;
+    int pick = 3;
+    if (!getenv("BOOD_NO_CALIB")) {
+        /* gate-shaped tensor: the small-hot-tensor ranking (pure
+           ALU throughput) does not always match full-model prefill
+           (streaming), so measure at a realistic shape. */
+        const int64_t ncol = 2560, nrow = 9728;
+        const uint32_t ntok = 32;
+        int64_t nb = ncol / 256;
+        size_t bytes = (size_t)nrow * (size_t)nb *
+                       (size_t)bood_ggml_type_size(type);
+        uint8_t *data = (uint8_t *)malloc(bytes);
+        float *x = (float *)malloc((size_t)ntok * (size_t)ncol * sizeof(float));
+        float *y = (float *)malloc((size_t)ntok * (size_t)nrow * sizeof(float));
+        if (data && x && y) {
+            uint32_t s = 2463534242u;
+            for (size_t i = 0; i < bytes; i++) {
+                s = s * 1664525u + 1013904223u;
+                data[i] = (uint8_t)(s >> 24);
+            }
+            for (size_t i = 0; i < (size_t)ntok * (size_t)ncol; i++) {
+                s = s * 1664525u + 1013904223u;
+                x[i] = ((int)((s >> 9) % 2000) - 1000) / 700.0f;
+            }
+            bood_tensor_t tw;
+            memset(&tw, 0, sizeof tw);
+            tw.type = type;
+            tw.dims[0] = (uint64_t)ncol;
+            tw.dims[1] = (uint64_t)nrow;
+            tw.data = data;
+            double tv, tb;
+            if (type == BOOD_GGML_Q2_K) {
+                tv = bood_calib_mm(matmat_q2_k_vnni, &tw, x, y, ntok);
+                tb = bood_calib_mm(matmat_q2_k_bw, &tw, x, y, ntok);
+            } else {
+                tv = bood_calib_mm(matmat_q3_k_vnni, &tw, x, y, ntok);
+                tb = bood_calib_mm(matmat_q3_k_bw, &tw, x, y, ntok);
+            }
+            if (tb < 0.97 * tv) pick = 2;
+            fprintf(stderr, "[bood] prefill calibration %s: vnni %.2f ms, "
+                            "bw %.2f ms -> %s\n",
+                    type == BOOD_GGML_Q2_K ? "Q2_K" : "Q3_K",
+                    tv / 1e6, tb / 1e6, pick == 2 ? "bw" : "vnni");
+        }
+        free(data); free(x); free(y);
+    }
+    atomic_store(slot, pick);
+    return pick;
+}
+#endif /* VNNI+BW calibration */
+
 /* ---- AVX2 tiled Q2_K/Q3_K matmat: same Q8_K activations and
   tile-4 register structure as the VNNI/BW paths, dot via
    maddubs+madd (ymm). Saturation bound as in the BW kernels. ---- */
@@ -4320,7 +4419,9 @@ void bood_matmat(const bood_tensor_t *w, const float *x, float *y,
             case BOOD_GGML_Q2_K: {
                 int isa = bood_isa_level();
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
-                if (isa >= 3) { matmat_q2_k_vnni(w, xc, yc, chunk, nrow, ncol); break; }
+                if (isa >= 3 && bood_pick_matmat_k(BOOD_GGML_Q2_K) >= 3) {
+                    matmat_q2_k_vnni(w, xc, yc, chunk, nrow, ncol); break;
+                }
 #endif
 #if defined(__AVX512F__) && defined(__AVX512BW__)
                 if (isa >= 2) { matmat_q2_k_bw(w, xc, yc, chunk, nrow, ncol); break; }
@@ -4330,7 +4431,9 @@ void bood_matmat(const bood_tensor_t *w, const float *x, float *y,
             case BOOD_GGML_Q3_K: {
                 int isa = bood_isa_level();
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
-                if (isa >= 3) { matmat_q3_k_vnni(w, xc, yc, chunk, nrow, ncol); break; }
+                if (isa >= 3 && bood_pick_matmat_k(BOOD_GGML_Q3_K) >= 3) {
+                    matmat_q3_k_vnni(w, xc, yc, chunk, nrow, ncol); break;
+                }
 #endif
 #if defined(__AVX512F__) && defined(__AVX512BW__)
                 if (isa >= 2) { matmat_q3_k_bw(w, xc, yc, chunk, nrow, ncol); break; }

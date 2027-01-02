@@ -185,7 +185,9 @@ void bood_matvec(const bood_tensor_t *w, const float *x, float *y);
    y[t] = W * x[t] for every t. Q8_0/Q4_0 stream each weight block once
    per chunk of up to BOOD_PREFILL_CHUNK tokens (activations are
    quantized for the whole chunk first), instead of once per token. */
+#ifndef BOOD_PREFILL_CHUNK
 #define BOOD_PREFILL_CHUNK 32
+#endif
 void bood_matmat(const bood_tensor_t *w, const float *x, float *y,
                  uint32_t ntok);
 /* Quantize [ntok][n] activations into thread-local scratch (valid
