@@ -652,6 +652,46 @@ reported informationally). Without a built llama.cpp checkout it
 SKIP-passes so plain `make test` stays green; enable with
 `LLAMA_DIR=/path/to/llama.cpp make test`.
 
+## Status addendum 7 (per-phase per-type kernel selection, 2027-01-02)
+
+Q2_K/Q3_K prefill (matmat) and decode (matvec) now each select
+their kernel independently, per type, resolved once per process
+at model load in `bood_calibrate_kernels()` (called from
+`bood_model_load`, before any timed region; ~0.5 s).
+
+- Candidates: compiled kernels at/below the CPU's (BOOD_ISA-capped)
+  ISA level — L3 {vnni,bw,avx2}, L2 {bw,avx2}, L1 {avx2}, L0 scalar.
+- Default: level order (vnni > bw > avx2). Calibration (gate-shaped
+  9728×2560 tensor, scale fields pinned to fp16 0.0123 via the new
+  `bood_fp16_from_f32`, best-of-5 after warmup, both phases) replaces
+  the default only when a challenger is ≥ `BOOD_CALIB_MARGIN_PCT`
+  percent faster (constant default 10; env override).
+- `BOOD_PREFILL_KERNEL` / `BOOD_DECODE_KERNEL`
+  (avx2|bw|avx512|vnni) override calibration per phase, clamped to
+  the best available candidate with a warning.
+  Precedence: override > calibrated > level-order.
+  `BOOD_NO_CALIB=1` keeps the old level-order behavior exactly.
+- `[bood] kernels: Q2_K prefill=... decode=... | Q3_K ...` prints
+  the resolved table at load; `tools/bench_harness.py` records
+  `kernel_prefill`/`kernel_decode` per row and marks rows invalid
+  when a used kernel exceeds the requested ISA level.
+- Tests: `tools/kernel_select_test.c` (margin/pick/clamp/parse/
+  resolve/fp16 round-trip, 52 checks),
+  `tools/kernel_logit_test.py` (cross-kernel logit agreement,
+  tol 0.06 from measured baselines; -t1/-t2 bitwise).
+
+Measured on the sandbox Xeon: no challenger clears the 10% margin
+at gate-shape burst timing for any slot (Q2_K prefill vnni 11.2 /
+bw 11.4 / avx2 16.4 ms; decode all ≈0.6 ms), so calibrated picks
+are vnni everywhere — the level-order default. End-to-end ablations
+on this shared host are not predicted by gate-shape kernel timing:
+prefill BW measured +16% over VNNI e2e (stable across reps) while
+isolated-kernel timings (hot, cache-evicted, rotating, sustained
+windows) gave inconsistent 0–17% gaps, and decode-kernel e2e
+rankings flip between reps. Sub-second calibration cannot capture
+sustained-load frequency effects; the margin/override knobs exist
+for hosts where the gaps are stable at kernel level.
+
 ## Appendix A — Verified vs hypothesis ledger
 
 | Claim | Grade | Basis |
