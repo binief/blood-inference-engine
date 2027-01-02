@@ -26,12 +26,14 @@ vs llama.cpp `7f5d680` measured on the same box:
 | decode @ ~4k ctx, F32 KV | ~29 tok/s | — | KV-traffic bound |
 | decode @ ~4k ctx, `BOOD_KV_Q8=1` | ~38–47 tok/s | — | integer KV decode path |
 
-Same fixtures in Q2_K/Q3_K (harness medians, `tools/bench_harness.py`):
-Q2_K pp768 ~96 (AVX2) / ~121 (AVX-512BW) / ~114 (VNNI) tok/s vs
-llama.cpp ~334; tg128 ~57 / ~62 / ~63 vs ~77. Q3_K is similar
-(pp768 ~86–111 vs ~520; tg128 ~46–53 vs ~58). Prefill chunking is
-the main remaining gap. Details in `docs/comparison-roadmap.md`
-addenda 4–5.
+Same fixtures in Q2_K/Q3_K (harness medians, `tools/bench_harness.py`,
+single-host re-run after the CPUID fix — see roadmap addendum 6):
+Q2_K pp768 ~96 (AVX2) / ~108 (AVX-512BW) / ~101 (VNNI) tok/s vs
+llama.cpp ~208; tg128 ~68 / ~68 / ~70 vs ~78. Q3_K is similar
+(pp768 ~87–101 vs ~405; tg128 ~52–59 vs ~58). Decode is at/near
+parity; the remaining prefill gap is compute-bound (larger prefill
+chunks were tested and rejected — 32 is optimal). Details in
+`docs/comparison-roadmap.md` addenda 4–6.
 
 How we got there: batched prefill in 32-token chunks (weights streamed
 once per chunk), an AVX-512-VNNI lane-per-row GEMM over a load-time

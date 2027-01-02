@@ -73,11 +73,15 @@ test: bood
 	$(PYTHON) tools/test_server.py $$tmp/tiny-q4_0.gguf ./bood; \
 	$(PYTHON) tools/test_server_concurrent.py $$tmp/tiny-q4_0.gguf ./bood; \
 	$(PYTHON) tools/test_pretok.py $$tmp/tiny-f32.gguf ./bood; \
+	$(CC) $(CFLAGS) -I. -o $$tmp/isa_test tools/isa_test.c \
+		src/gguf.c src/tokenizer.c -lm; \
+	$$tmp/isa_test || exit 1; \
 	$(CC) $(CFLAGS) -I. -o $$tmp/overflow_test tools/overflow_test.c \
 		src/gguf.c src/tokenizer.c -lm; \
 	for isa in avx2 avx512 vnni; do \
 		BOOD_ISA=$$isa $$tmp/overflow_test || exit 1; \
 	done; \
+	$(PYTHON) tools/gate_check.py --llama-dir $${LLAMA_DIR:-} || exit 1; \
 	echo "make test: all passed"
 
 clean:
