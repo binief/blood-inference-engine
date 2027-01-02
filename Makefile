@@ -58,6 +58,8 @@ test: bood
 	for q in q2_k q3_k q4_k q5_k q6_k; do \
 		$(PYTHON) tools/reference.py $$tmp/tiny-$$q.gguf --bood ./bood --tol 0.08; \
 	done; \
+	$(PYTHON) tools/reference.py $$tmp/tiny-q2_k.gguf --bood ./bood --tol 0.08 --tokens $$T40; \
+	$(PYTHON) tools/reference.py $$tmp/tiny-q3_k.gguf --bood ./bood --tol 0.08 --tokens $$T40; \
 	$(PYTHON) tools/reference.py $$tmp/tiny-f32.gguf --bood ./bood --tokens $$T40; \
 	$(PYTHON) tools/reference.py $$tmp/tiny-qwen3dec-f32.gguf --bood ./bood --rope auto --tokens $$T40; \
 	$(PYTHON) tools/reference.py $$tmp/tiny-q8_0.gguf --bood ./bood --tol 0.05 --tokens $$T16; \
@@ -71,6 +73,11 @@ test: bood
 	$(PYTHON) tools/test_server.py $$tmp/tiny-q4_0.gguf ./bood; \
 	$(PYTHON) tools/test_server_concurrent.py $$tmp/tiny-q4_0.gguf ./bood; \
 	$(PYTHON) tools/test_pretok.py $$tmp/tiny-f32.gguf ./bood; \
+	$(CC) $(CFLAGS) -I. -o $$tmp/overflow_test tools/overflow_test.c \
+		src/gguf.c src/tokenizer.c -lm; \
+	for isa in avx2 avx512 vnni; do \
+		BOOD_ISA=$$isa $$tmp/overflow_test || exit 1; \
+	done; \
 	echo "make test: all passed"
 
 clean:

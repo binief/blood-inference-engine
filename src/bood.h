@@ -213,6 +213,12 @@ void bood_matvec_expert(const bood_tensor_t *w, uint32_t expert,
 void bood_matmat_expert(const bood_tensor_t *w, uint32_t expert,
                         const float *x, float *y, uint32_t ntok);
 float bood_fp16_to_f32(uint16_t h);
+/* Runtime CPU ISA level for kernel dispatch: 0 scalar, 1 AVX2,
+   2 AVX-512F+BW, 3 AVX-512-VNNI. Detected once via CPUID (with OS
+   vector-state checks), cached. Env BOOD_ISA=avx2|avx512|vnni|scalar
+   caps the detected level (requesting more than the CPU has clamps
+   to the detected level). */
+int bood_isa_level(void);
 int   bood_ggml_block_size(uint32_t type);
 int   bood_ggml_type_size(uint32_t type);
 bool  bood_ggml_supported(uint32_t type);
