@@ -76,12 +76,15 @@ test: bood
 	$(CC) $(CFLAGS) -I. -o $$tmp/isa_test tools/isa_test.c \
 		src/gguf.c src/tokenizer.c -lm; \
 	$$tmp/isa_test || exit 1; \
+	$(CC) $(CFLAGS) -I. -o $$tmp/isa_detect_test tools/isa_detect_test.c \
+		src/gguf.c src/tokenizer.c -lm; \
+	$$tmp/isa_detect_test || exit 1; \
 	$(CC) $(CFLAGS) -I. -o $$tmp/overflow_test tools/overflow_test.c \
 		src/gguf.c src/tokenizer.c -lm; \
 	for isa in avx2 avx512 vnni; do \
 		BOOD_ISA=$$isa $$tmp/overflow_test || exit 1; \
 	done; \
-	$(PYTHON) tools/gate_check.py --llama-dir $${LLAMA_DIR:-} || exit 1; \
+	$(PYTHON) tools/gate_check.py --llama-dir "$${LLAMA_DIR:-}" || exit 1; \
 	echo "make test: all passed"
 
 clean:

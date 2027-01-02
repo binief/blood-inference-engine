@@ -65,6 +65,7 @@ void bood_quant_prof(double *act_s, double *batch_s,
    kernel families still select at compile time; when the build
    targets a higher level than the CPU has we warn once rather than
    misrouting silently. */
+#if defined(__x86_64__)
 /* Pure leaf->level mapping (unit-tested by tools/isa_test.c with
    synthetic CPUID values). Bits: leaf1 ECX: OSXSAVE=27, AVX=28
    (bit 5 is VMX — NOT AVX2; cloud VMs often hide VMX, and gating
@@ -95,6 +96,7 @@ static int bood_isa_from_leaves(unsigned int leaf1_ecx,
     }
     return level;
 }
+#endif /* __x86_64__ */
 
 #if defined(__x86_64__)
 #include <cpuid.h>
@@ -128,6 +130,7 @@ int bood_isa_level(void) {
 #else
     lv = 0;
 #endif
+    fprintf(stderr, "[bood] ISA detected level %d\n", lv);
     const char *e = getenv("BOOD_ISA");
     if (e) {
         int cap = -1;

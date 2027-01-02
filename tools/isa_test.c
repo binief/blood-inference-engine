@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__x86_64__)
 #include "src/quant.c"
 
 #define L1_OSXSAVE (1u << 27)
@@ -90,3 +91,10 @@ int main(void) {
     printf("isa_test: PASS\n");
     return 0;
 }
+#else /* !__x86_64__ */
+int main(void) {
+    printf("isa_test: SKIP (not x86_64; bood_isa_from_leaves is "
+           "unavailable)\n");
+    return 0;
+}
+#endif

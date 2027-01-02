@@ -10,8 +10,10 @@ the environment in JSON. Runnable standalone or in a Kaggle notebook:
 
 Runs blood at -t THREADS for each requested ISA path
 (--isa avx2,avx512,vnni; BOOD_ISA is clamped to what the CPU has, and
-the effective level is parsed from blood's stderr and recorded) and
-llama-bench once per model. Reports medians over --reps runs.
+the effective and detected levels are parsed from blood's stderr
+and recorded; rows whose effective level differs from the
+requested one are kept but marked invalid) interleaved rep-by-rep
+with llama-bench. Reports medians over --reps runs.
 
 Prompt token ids are derived from the model's vocab size (read via
 `bood info`) so the same script works on synthetic and real GGUFs.
@@ -42,7 +44,7 @@ def cpu_info():
     m = re.search(r"^flags\s*:\s*(.+)$", text, re.M)
     if m:
         flags = m.group(1)
-    for f in ("avx2", "avx512f", "avx512bw", "avx512vl", "avx512vnni",
+    for f in ("avx2", "avx512f", "avx512bw", "avx512vl",
               "avx512_vnni", "fma", "f16c", "bmi2"):
         info["flags"][f] = f in flags.split()
     return info
@@ -80,6 +82,8 @@ def prompt_ids(vocab, n):
 _BLOOD_RE = re.compile(
     r"prefill=([\d.]+) tok/s.*decode=([\d.]+) tok/s")
 _ISA_RE = re.compile(r"effective ISA level (\d+)")
+_DETECTED_RE = re.compile(r"ISA detected level (\d+)")
+ISA_LEVELS = {"avx2": 1, "avx512": 2, "vnni": 3}
 
 
 def run_blood_once(bood, model, ids, gen, threads, isa):
@@ -98,7 +102,10 @@ def run_blood_once(bood, model, ids, gen, threads, isa):
     if not m:
         raise RuntimeError(f"could not parse blood bench output:\n{text[-2000:]}")
     mi = _ISA_RE.search(text)
-    return float(m.group(1)), float(m.group(2)), (int(mi.group(1)) if mi else None)
+    md = _DETECTED_RE.search(text)
+    return (float(m.group(1)), float(m.group(2)),
+            (int(mi.group(1)) if mi else None),
+            (int(md.group(1)) if md else None))
 
 
 def run_llama_once(llama_bench, model, pp, gen, threads):
@@ -136,50 +143,72 @@ def main():
     ap.add_argument("--out", default="bench-results.json")
     args = ap.parse_args()
 
-    blood_commit = git_commit(".")
+    blood_commit = git_commit(os.path.dirname(os.path.abspath(__file__)))
     llama_commit = args.llama_commit or (
         git_commit(args.llama_dir) if args.llama_dir else "unknown")
     isas = [s.strip() for s in args.isa.split(",") if s.strip()]
     results = []
+    blood_detected = None
     for model in args.model:
         vocab = blood_vocab(args.bood, model)
         ids = prompt_ids(vocab, args.pp)
+        # Interleave: reps are the outer loop, ISAs (and llama.cpp,
+        # if given) run inside each rep, so host drift affects
+        # every configuration about equally.
+        acc = {isa: {"pres": [], "decs": [], "eff": None, "det": None}
+               for isa in isas}
+        llama_pres, llama_decs = [], []
+        for _rep in range(args.reps):
+            for isa in isas:
+                p, d, e, det = run_blood_once(
+                    args.bood, model, ids, args.gen, args.threads, isa)
+                a = acc[isa]
+                a["pres"].append(p)
+                a["decs"].append(d)
+                a["eff"] = e
+                a["det"] = det
+                if det is not None:
+                    blood_detected = det
+            if args.llama:
+                p, d = run_llama_once(args.llama, model, args.pp,
+                                      args.gen, args.threads)
+                llama_pres.append(p)
+                llama_decs.append(d)
         for isa in isas:
-            pres, decs, eff = [], [], None
-            for _ in range(args.reps):
-                p, d, e = run_blood_once(args.bood, model, ids, args.gen,
-                                         args.threads, isa)
-                pres.append(p)
-                decs.append(d)
-                eff = e
+            a = acc[isa]
+            want = ISA_LEVELS.get(isa)
+            valid = want is not None and a["eff"] == want
             results.append({
                 "model": model, "engine": "blood",
-                "isa_requested": isa, "isa_effective": eff,
-                "prefill_tok_s_median": median(pres),
-                "decode_tok_s_median": median(decs),
-                "prefill_runs": pres, "decode_runs": decs,
+                "isa_requested": isa, "isa_detected": a["det"],
+                "isa_effective": a["eff"], "valid": valid,
+                "prefill_tok_s_median": median(a["pres"]),
+                "decode_tok_s_median": median(a["decs"]),
+                "prefill_runs": a["pres"], "decode_runs": a["decs"],
             })
-            print(f"blood  {model} ISA={isa} (eff {eff}) "
-                  f"pp{args.pp}={median(pres):.1f} tg={median(decs):.1f} tok/s")
+            print(f"blood  {model} ISA={isa} (eff {a['eff']}) "
+                  f"pp{args.pp}={median(a['pres']):.1f} "
+                  f"tg={median(a['decs']):.1f} tok/s")
+            if not valid:
+                print(f"warning: blood ISA={isa} requested level "
+                      f"{want}, effective level {a['eff']} "
+                      f"(detected {a['det']}); row kept in JSON but "
+                      f"marked invalid")
         if args.llama:
-            pres, decs = [], []
-            for _ in range(args.reps):
-                p, d = run_llama_once(args.llama, model, args.pp, args.gen,
-                                      args.threads)
-                pres.append(p)
-                decs.append(d)
             results.append({
                 "model": model, "engine": "llama.cpp",
-                "prefill_tok_s_median": median(pres),
-                "decode_tok_s_median": median(decs),
-                "prefill_runs": pres, "decode_runs": decs,
+                "prefill_tok_s_median": median(llama_pres),
+                "decode_tok_s_median": median(llama_decs),
+                "prefill_runs": llama_pres, "decode_runs": llama_decs,
             })
-            print(f"llama  {model} pp{args.pp}={median(pres):.1f} "
-                  f"tg={median(decs):.1f} tok/s")
+            print(f"llama  {model} pp{args.pp}={median(llama_pres):.1f} "
+                  f"tg={median(llama_decs):.1f} tok/s")
 
+    cpu = cpu_info()
+    cpu["isa_detected"] = blood_detected
     report = {
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "cpu": cpu_info(),
+        "cpu": cpu,
         "blood_commit": blood_commit,
         "llama_commit": llama_commit,
         "threads": args.threads,
