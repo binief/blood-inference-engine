@@ -692,6 +692,59 @@ rankings flip between reps. Sub-second calibration cannot capture
 sustained-load frequency effects; the margin/override knobs exist
 for hosts where the gaps are stable at kernel level.
 
+## Status addendum 8 (measured defaults + on-model pairwise calibration, 2027-01-02)
+
+Step A first: a repeated end-to-end A/B (`tools/kernel_ab_bench.py`,
+candidates interleaved within each of 7 reps, pp768/tg128, each kernel
+forced with `BOOD_NO_CALIB=1`; real winner = >=5% median beat AND
+>=6/7 paired wins vs the vnni default). Results on the sandbox Xeon
+(AVX-512-VNNI, 2 vCPU; tok/s medians):
+
+| slot | vnni | bw (beat%, wins) | avx2 (beat%, wins) | decision |
+|---|---|---|---|---|
+| Q2_K prefill | 131.7 | 144.2 (+9.5%, 7/7) | 118.0 (-10.4%, 0) | bw is a real winner |
+| Q2_K decode | 105.7 | 95.8 (-9.3%, 2) | 99.9 (-5.4%, 2) | none; vnni stays |
+| Q3_K prefill | 124.7 | 136.7 (+9.6%, 6/7) | 107.2 (-14.0%, 0) | bw is a real winner |
+| Q3_K decode | 65.5 | 64.0 (-2.3%, 2) | 54.2 (-17.3%, 0) | none; vnni stays |
+
+The earlier single-run Q2_K decode AVX2 win (65.2 vs 54.8 tok/s) does
+not reproduce under interleaving (-5.4% median, 2/7 paired wins), so
+the decode default is unchanged; the prefill slots take bw.
+
+Step B replaces the addendum-7 synthetic-tensor calibration with
+on-model pairwise calibration in `bood_calibrate_kernels`: only types
+present in the loaded model are timed (absent types are logged and
+skipped — the old ~0.46 s synthetic cost is gone); the subject is the
+first FFN gate/up tensor of the type (else any 2D tensor with
+ncol % 256 == 0), read-only, with scratch activations; timings go
+through the same kernels dispatch uses (matmat at
+ntok=BOOD_PREFILL_CHUNK, matvec). Default and challengers run
+interleaved for 5 reps; a challenger replaces the default only if its
+median beats the default's by >= BOOD_CALIB_MARGIN_PCT (default now 5,
+env-overridable) AND wins >=4/5 paired reps (`bood_decide_kernel`).
+Slot defaults live in `bood_default_kernel_table` at the top of
+quant.c (prefill bw per Step A, decode vnni). A 1.2 s budget guard
+(reps drop to 3 after 0.75 s, hard stop at 1.2 s, both logged) caps
+load-time cost; measured here: load 0.22-0.25 s with calibration vs
+0.00 s with BOOD_NO_CALIB=1, and the NO_CALIB kernels line equals the
+table exactly. Live picks agree with Step A on both fixtures (Q2_K
+prefill: bw 11.6 ms vs vnni 14.5 ms median, vnni 0/5 pairs; decode
+tied at ~0.5 ms -> vnni kept). Overrides/precedence/warnings unchanged.
+
+Step C: `kernel_select_test` (62 checks) covers the decision
+boundaries (4% win keeps, 6% at 5/5 switches, 6% at 3/5 keeps, ties
+keep, 4/5 boundary switches, n=3 budget mode), the default-table
+fallback, and absent-type handling with a stub model lacking Q3_K
+(no calibration tensor, defaults kept; the live skip line appears in
+`bood info`). `kernel_logit_test.py` gains a BOOD_REAL_Q2K /
+BOOD_REAL_Q3K real-model mode (REAL_TOL 0.25 per the addendum-7 gate
+measurements; unset -> SKIP message, exit 0, never fails the build;
+path exercised here on the 4B-shape fixture: bw max|dlogit| = 0.116
+PASS — above the tiny-fixture 0.06, as expected at real logit scale).
+`make test` green; x86-64 native build warning-free (-Wall -Wextra);
+non-x86 compile of quant.c/gguf.c (ARM-simulation guards) warning-free;
+a native ARM build was not run in this sandbox.
+
 ## Appendix A — Verified vs hypothesis ledger
 
 | Claim | Grade | Basis |
